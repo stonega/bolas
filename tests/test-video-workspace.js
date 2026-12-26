@@ -98,6 +98,24 @@ try {
   assert(restored.session.timestampUs === 2_250_000, 'playhead position was lost');
   assertBytesEqual(videoWorkspaceSourceBytes(restored), sourceBytes, 'source video bytes changed');
 
+  const reusedAssetWorkspace = createVideoWorkspace({
+    edit: workspace.edit,
+    session: workspace.session,
+    sourceAsset: workspace.source.asset,
+    sourceMetadata: {
+      displayName: 'recording.webm',
+      durationUs: 8_000_000,
+      height: 1080,
+      originalMimeType: 'video/webm',
+      width: 1920,
+    },
+  });
+  assertBytesEqual(
+    videoWorkspaceSourceBytes(reusedAssetWorkspace),
+    sourceBytes,
+    'reused source asset must preserve exact source bytes',
+  );
+
   const future = JSON.parse(JSON.stringify(workspace));
   future.version = VIDEO_WORKSPACE_VERSION + 1;
   let rejectedFuture = false;

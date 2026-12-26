@@ -27,51 +27,75 @@ export function autoFocusSampleRate(
   return clamp(Math.min(maxRate, maxSamples / seconds), 0.000001, maxRate);
 }
 
+const CELL_SIZE = 12;
+
+let componentScratch = null;
+
+function ensureComponentScratch(numCells) {
+  if (!componentScratch || componentScratch.numCells !== numCells) {
+    componentScratch = {
+      cellChanged: new Uint16Array(numCells),
+      maxX: new Uint16Array(numCells),
+      maxY: new Uint16Array(numCells),
+      minX: new Uint16Array(numCells),
+      minY: new Uint16Array(numCells),
+      numCells,
+      queue: new Int32Array(numCells),
+      visited: new Uint8Array(numCells),
+    };
+  }
+  return componentScratch;
+}
+
 function changedComponents(previous, current, threshold) {
   const { data, height, width } = current;
-  if (
-    previous.width !== width ||
-    previous.height !== height ||
-    previous.data.length !== data.length
-  )
+  const previousData = previous.data;
+  if (previous.width !== width || previous.height !== height || previousData.length !== data.length)
     return { changed: 0, components: [] };
 
-  const cellSize = 12;
-  const columns = Math.ceil(width / cellSize);
-  const rows = Math.ceil(height / cellSize);
-  const cells = Array.from({ length: columns * rows }, () => ({
-    changed: 0,
-    maxX: 0,
-    maxY: 0,
-    minX: width,
-    minY: height,
-  }));
-  let changed = 0;
+  const totalPixels = width * height;
+  const maxChanged = Math.floor(totalPixels * MAX_CHANGED_FRAME_RATIO);
+  const columns = Math.ceil(width / CELL_SIZE);
+  const rows = Math.ceil(height / CELL_SIZE);
+  const numCells = columns * rows;
+  const { cellChanged, maxX, maxY, minX, minY, queue, visited } = ensureComponentScratch(numCells);
 
+  cellChanged.fill(0);
+  minX.fill(width);
+  minY.fill(height);
+  maxX.fill(0);
+  maxY.fill(0);
+
+  let changed = 0;
   for (let y = 0; y < height; y++) {
     const row = y * width;
+    const cellRow = ((y / CELL_SIZE) | 0) * columns;
     for (let x = 0; x < width; x++) {
       const index = row + x;
-      if (Math.abs(data[index] - previous.data[index]) < threshold) continue;
+      let diff = data[index] - previousData[index];
+      if (diff < 0) diff = -diff;
+      if (diff < threshold) continue;
       changed++;
-      const cell = cells[Math.floor(y / cellSize) * columns + Math.floor(x / cellSize)];
-      cell.changed++;
-      cell.minX = Math.min(cell.minX, x);
-      cell.minY = Math.min(cell.minY, y);
-      cell.maxX = Math.max(cell.maxX, x);
-      cell.maxY = Math.max(cell.maxY, y);
+      if (changed > maxChanged) return { changed, components: [] };
+      const cellIndex = cellRow + ((x / CELL_SIZE) | 0);
+      cellChanged[cellIndex]++;
+      if (x < minX[cellIndex]) minX[cellIndex] = x;
+      if (y < minY[cellIndex]) minY[cellIndex] = y;
+      if (x > maxX[cellIndex]) maxX[cellIndex] = x;
+      if (y > maxY[cellIndex]) maxY[cellIndex] = y;
     }
   }
 
-  if (changed < 6 || changed / (width * height) > MAX_CHANGED_FRAME_RATIO)
-    return { changed, components: [] };
+  if (changed < 6) return { changed, components: [] };
 
-  const active = cells.map((cell) => cell.changed >= 2);
-  const visited = new Uint8Array(cells.length);
+  visited.fill(0);
+  const minimumComponentChanged = Math.max(6, changed * 0.12);
   const components = [];
-  for (let cellIndex = 0; cellIndex < cells.length; cellIndex++) {
-    if (!active[cellIndex] || visited[cellIndex]) continue;
-    const queue = [cellIndex];
+  for (let cellIndex = 0; cellIndex < numCells; cellIndex++) {
+    if (cellChanged[cellIndex] < 2 || visited[cellIndex]) continue;
+    let queueHead = 0;
+    let queueTail = 0;
+    queue[queueTail++] = cellIndex;
     visited[cellIndex] = 1;
     const component = {
       changed: 0,
@@ -80,29 +104,30 @@ function changedComponents(previous, current, threshold) {
       minX: width,
       minY: height,
     };
-    for (let cursor = 0; cursor < queue.length; cursor++) {
-      const index = queue[cursor];
-      const cell = cells[index];
-      component.changed += cell.changed;
-      component.minX = Math.min(component.minX, cell.minX);
-      component.minY = Math.min(component.minY, cell.minY);
-      component.maxX = Math.max(component.maxX, cell.maxX);
-      component.maxY = Math.max(component.maxY, cell.maxY);
+    while (queueHead < queueTail) {
+      const index = queue[queueHead++];
+      component.changed += cellChanged[index];
+      if (minX[index] < component.minX) component.minX = minX[index];
+      if (minY[index] < component.minY) component.minY = minY[index];
+      if (maxX[index] > component.maxX) component.maxX = maxX[index];
+      if (maxY[index] > component.maxY) component.maxY = maxY[index];
       const column = index % columns;
-      const row = Math.floor(index / columns);
-      for (let yOffset = -1; yOffset <= 1; yOffset++) {
-        for (let xOffset = -1; xOffset <= 1; xOffset++) {
-          const nextColumn = column + xOffset;
-          const nextRow = row + yOffset;
-          if (nextColumn < 0 || nextColumn >= columns || nextRow < 0 || nextRow >= rows) continue;
-          const nextIndex = nextRow * columns + nextColumn;
-          if (!active[nextIndex] || visited[nextIndex]) continue;
+      const row = (index / columns) | 0;
+      const rowStart = row > 0 ? row - 1 : 0;
+      const rowEnd = row + 1 < rows ? row + 1 : rows - 1;
+      const columnStart = column > 0 ? column - 1 : 0;
+      const columnEnd = column + 1 < columns ? column + 1 : columns - 1;
+      for (let nextRow = rowStart; nextRow <= rowEnd; nextRow++) {
+        const nextRowOffset = nextRow * columns;
+        for (let nextColumn = columnStart; nextColumn <= columnEnd; nextColumn++) {
+          const nextIndex = nextRowOffset + nextColumn;
+          if (cellChanged[nextIndex] < 2 || visited[nextIndex]) continue;
           visited[nextIndex] = 1;
-          queue.push(nextIndex);
+          queue[queueTail++] = nextIndex;
         }
       }
     }
-    if (component.changed >= Math.max(6, changed * 0.12)) components.push(component);
+    if (component.changed >= minimumComponentChanged) components.push(component);
   }
   return { changed, components };
 }
@@ -148,14 +173,18 @@ export function detectFrameInputActivity(previous, current, options = {}) {
 
 function addActivity(events, observation) {
   const activity = observation.activity;
-  const matching = [...events]
-    .reverse()
-    .find(
-      (event) =>
-        observation.startUs - event.lastUs <= 900_000 &&
-        distance(event, activity) <= 0.16 &&
-        Math.abs(event.focusY - activity.focusY) <= 0.1,
-    );
+  let matching = null;
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    if (
+      observation.startUs - event.lastUs <= 900_000 &&
+      distance(event, activity) <= 0.16 &&
+      Math.abs(event.focusY - activity.focusY) <= 0.1
+    ) {
+      matching = event;
+      break;
+    }
+  }
   if (!matching) {
     events.push({
       changed: activity.changed,

@@ -1,3 +1,4 @@
+import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio?version=2.0';
 import GLib from 'gi://GLib?version=2.0';
 
@@ -10,7 +11,17 @@ import {
   shareImageLayout,
 } from '../share/renderer.js';
 import { normalizeVideoEdit, selectedVideoDurationUs } from '../video/edit.js';
-import { checkExportCancellation, runExportProcess } from './export-process.js';
+import {
+  checkExportCancellation,
+  exportCancellationError,
+  runExportProcess,
+} from './export-process.js';
+
+let cachedH264Encoder = null;
+
+export function resetH264EncoderCache() {
+  cachedH264Encoder = null;
+}
 
 function canonicalPath(path) {
   return GLib.canonicalize_filename(String(path ?? ''), null);
@@ -109,7 +120,7 @@ export function buildVideoFilterGraph(edit, durationUs, options = {}) {
     const next = `video-${++sequence}`;
     filters.push(`[${current}]split=2[${base}][${source}]`);
     filters.push(
-      `[${source}]crop=${width}:${height}:${x}:${y},boxblur=luma_radius=${lumaRadius}:luma_power=1:chroma_radius=${chromaRadius}:chroma_power=1[${patch}]`,
+      `[${source}]crop=${width}:${height}:${x}:${y},boxblur=luma_radius=${lumaRadius}:luma_power=1:chroma_radius=${chromaRadius}:chroma_power=1:enable='between(t,${range.start},${range.end})'[${patch}]`,
     );
     filters.push(
       `[${base}][${patch}]overlay=${x}:${y}:enable='between(t,${range.start},${range.end})'[${next}]`,
@@ -163,8 +174,8 @@ export function buildVideoFilterGraph(edit, durationUs, options = {}) {
       `[${current}]scale=${videoWidth}:${videoHeight}:flags=lanczos,format=rgba[share-video]`,
     );
     filters.push('[2:v]format=gray[share-mask]');
-    filters.push('[share-video][share-mask]alphamerge[share-rounded]');
-    filters.push('[1:v]format=rgba[share-background]');
+    filters.push('[share-video][share-mask]alphamerge=eof_action=repeat[share-rounded]');
+    filters.push('[1:v]format=rgba,loop=-1:size=1:start=0,setpts=N/(30*TB)[share-background]');
     filters.push(
       `[share-background][share-rounded]overlay=${videoX}:${videoY}:shortest=1,format=yuv420p[${next}]`,
     );
@@ -233,20 +244,36 @@ export function buildVideoExportArguments(
   if (normalized.shareEnabled) {
     if (!options.backdropPath || !options.maskPath)
       throw new Error('The share-video render assets are unavailable.');
-    args.push(
-      '-loop',
-      '1',
-      '-framerate',
-      '30',
-      '-i',
-      options.backdropPath,
-      '-loop',
-      '1',
-      '-framerate',
-      '30',
-      '-i',
-      options.maskPath,
-    );
+    if (options.backdropRaw) {
+      args.push(
+        '-f',
+        'rawvideo',
+        '-pixel_format',
+        'rgba',
+        '-video_size',
+        `${options.backdropRaw.width}x${options.backdropRaw.height}`,
+        '-framerate',
+        '30',
+        '-i',
+        options.backdropPath,
+      );
+    } else {
+      args.push('-framerate', '30', '-i', options.backdropPath);
+    }
+    if (options.maskRaw) {
+      args.push(
+        '-f',
+        'rawvideo',
+        '-pixel_format',
+        'rgba',
+        '-video_size',
+        `${options.maskRaw.width}x${options.maskRaw.height}`,
+        '-i',
+        options.maskPath,
+      );
+    } else {
+      args.push('-i', options.maskPath);
+    }
   }
   args.push('-filter_complex', filterComplex, '-map', '[outv]');
   if (normalized.muted) args.push('-an');
@@ -292,9 +319,15 @@ export function buildVideoExportArguments(
   return args;
 }
 
-async function availableH264Encoder(cancellable) {
+export async function availableH264Encoder(
+  cancellable = null,
+  { runProcess = runExportProcess } = {},
+) {
+  checkExportCancellation(cancellable);
+  if (cachedH264Encoder !== null) return cachedH264Encoder;
+
   const encoders = new Set();
-  await runExportProcess(['ffmpeg', '-hide_banner', '-encoders'], {
+  await runProcess(['ffmpeg', '-hide_banner', '-encoders'], {
     cancellable,
     unavailableMessage: 'The FFmpeg video exporter is unavailable. Install FFmpeg and try again.',
     failureMessage: 'Could not check the available video encoders.',
@@ -303,38 +336,104 @@ async function availableH264Encoder(cancellable) {
       if (encoder) encoders.add(encoder);
     },
   });
-  if (encoders.has('libx264')) return 'libx264';
-  if (encoders.has('libopenh264')) return 'libopenh264';
+  if (encoders.has('libx264')) {
+    cachedH264Encoder = 'libx264';
+    return cachedH264Encoder;
+  }
+  if (encoders.has('libopenh264')) {
+    cachedH264Encoder = 'libopenh264';
+    return cachedH264Encoder;
+  }
   throw new Error(
     'MP4 export needs an FFmpeg H.264 encoder (x264 or OpenH264). Install one or choose WebM.',
   );
 }
 
-function writeRenderSurface(surface, path) {
+function surfaceToRawRgbaBytes(surface) {
+  const width = surface.getWidth();
+  const height = surface.getHeight();
+  const pixbuf = Gdk.pixbuf_get_from_surface(surface, 0, 0, width, height);
+  if (!pixbuf) throw new Error('Could not convert the temporary video render asset.');
+  const channels = pixbuf.get_n_channels();
+  const rowstride = pixbuf.get_rowstride();
+  const expectedRowBytes = width * 4;
+  const pixelBytes = pixbuf.read_pixel_bytes();
+  if (channels === 4 && rowstride === expectedRowBytes) {
+    return { bytes: pixelBytes, height, width };
+  }
+  const source = pixelBytes.toArray();
+  const packed = new Uint8Array(expectedRowBytes * height);
+  for (let y = 0; y < height; y++) {
+    const srcRow = y * rowstride;
+    const dstRow = y * expectedRowBytes;
+    if (channels === 4) {
+      packed.set(source.subarray(srcRow, srcRow + expectedRowBytes), dstRow);
+    } else {
+      for (let x = 0; x < width; x++) {
+        const srcOffset = srcRow + x * channels;
+        const dstOffset = dstRow + x * 4;
+        packed[dstOffset] = source[srcOffset];
+        packed[dstOffset + 1] = source[srcOffset + 1];
+        packed[dstOffset + 2] = source[srcOffset + 2];
+        packed[dstOffset + 3] = 255;
+      }
+    }
+  }
+  return { bytes: new GLib.Bytes(packed), height, width };
+}
+
+function writeRawSurfaceAsync(surface, path, cancellable) {
+  let raw;
   try {
-    surface.writeToPNG(path);
-    if (GLib.chmod(path, 0o600) !== 0)
-      throw new Error('Could not secure the temporary video render asset.');
+    raw = surfaceToRawRgbaBytes(surface);
   } finally {
     surface.finish();
   }
+  const file = Gio.File.new_for_path(path);
+  return new Promise((resolve, reject) => {
+    file.replace_contents_bytes_async(
+      raw.bytes,
+      null,
+      false,
+      Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION,
+      cancellable,
+      (source, result) => {
+        try {
+          const [success] = source.replace_contents_finish(result);
+          if (!success) throw new Error('Could not write the temporary video render asset.');
+          if (GLib.chmod(path, 0o600) !== 0)
+            throw new Error('Could not secure the temporary video render asset.');
+          resolve({ height: raw.height, width: raw.width });
+        } catch (error) {
+          reject(cancellable?.is_cancelled() ? exportCancellationError() : error);
+        }
+      },
+    );
+  });
 }
 
-function createShareRenderAssets(directory, stem, edit, sourceWidth, sourceHeight) {
-  const backdropPath = GLib.build_filenamev([directory, `.${stem}.backdrop.png`]);
-  const maskPath = GLib.build_filenamev([directory, `.${stem}.mask.png`]);
+async function createShareRenderAssets(
+  directory,
+  stem,
+  edit,
+  sourceWidth,
+  sourceHeight,
+  cancellable,
+) {
+  const backdropPath = GLib.build_filenamev([directory, `.${stem}.backdrop.raw`]);
+  const maskPath = GLib.build_filenamev([directory, `.${stem}.mask.raw`]);
   const { width: canvasWidth, height: canvasHeight } = shareCanvasSize(edit.share.ratioId);
   const layout = shareImageLayout(sourceWidth, sourceHeight, canvasWidth, canvasHeight, edit.share);
+  const maskWidth = evenSize(layout.width);
+  const maskHeight = evenSize(layout.height);
   try {
-    writeRenderSurface(
-      renderShareVideoBackdrop(sourceWidth, sourceHeight, edit.share),
-      backdropPath,
-    );
-    writeRenderSurface(
-      renderShareVideoMask(evenSize(layout.width), evenSize(layout.height), layout.radius),
-      maskPath,
-    );
-    return { backdropPath, maskPath };
+    const backdropSurface = renderShareVideoBackdrop(sourceWidth, sourceHeight, edit.share);
+    const maskSurface = renderShareVideoMask(maskWidth, maskHeight, layout.radius);
+    const [backdropRaw, maskRaw] = await Promise.all([
+      writeRawSurfaceAsync(backdropSurface, backdropPath, cancellable),
+      writeRawSurfaceAsync(maskSurface, maskPath, cancellable),
+    ]);
+    return { backdropPath, backdropRaw, maskPath, maskRaw };
   } catch (error) {
     for (const path of [backdropPath, maskPath]) {
       if (GLib.file_test(path, GLib.FileTest.EXISTS)) GLib.unlink(path);
@@ -384,12 +483,13 @@ export async function exportEditedVideo({
     onProgress?.({ fraction: null, message: 'Preparing video…' });
     const h264Encoder = format === 'mp4' ? await availableH264Encoder(cancellable) : null;
     if (normalized.shareEnabled)
-      assets = createShareRenderAssets(
+      assets = await createShareRenderAssets(
         directory,
         renderId,
         normalized,
         Number(sourceWidth),
         Number(sourceHeight),
+        cancellable,
       );
     const args = buildVideoExportArguments(inputPath, temporaryPath, normalized, durationUs, {
       ...assets,

@@ -262,9 +262,10 @@ export function resizeVideoTimelineBlock(
   id = '',
   edge = '',
   timestampUs = 0,
+  options = null,
 ) {
   const duration = microseconds(durationUs);
-  const normalized = normalizeVideoEdit(edit, duration);
+  const normalized = options?.normalized ? edit : normalizeVideoEdit(edit, duration);
   const blockKind = String(kind);
   const blockId = String(id);
   const resizeEdge = String(edge);
@@ -273,20 +274,21 @@ export function resizeVideoTimelineBlock(
   const timestamp = clamp(microseconds(timestampUs), 0, duration);
   if (['video', 'audio', 'speed'].includes(blockKind)) {
     const minimumDuration = Math.min(MIN_VIDEO_TRIM_DURATION_US, duration);
-    return normalizeVideoEdit(
-      {
-        ...normalized,
-        trimEndUs:
-          resizeEdge === 'end'
-            ? clamp(timestamp, normalized.trimStartUs + minimumDuration, duration)
-            : normalized.trimEndUs,
-        trimStartUs:
-          resizeEdge === 'start'
-            ? clamp(timestamp, 0, normalized.trimEndUs - minimumDuration)
-            : normalized.trimStartUs,
-      },
-      duration,
-    );
+    const trimEndUs =
+      resizeEdge === 'end'
+        ? clamp(timestamp, normalized.trimStartUs + minimumDuration, duration)
+        : normalized.trimEndUs;
+    const trimStartUs =
+      resizeEdge === 'start'
+        ? clamp(timestamp, 0, normalized.trimEndUs - minimumDuration)
+        : normalized.trimStartUs;
+    if (trimStartUs === normalized.trimStartUs && trimEndUs === normalized.trimEndUs)
+      return normalized;
+    return {
+      ...normalized,
+      trimEndUs,
+      trimStartUs,
+    };
   }
 
   const collectionName =
@@ -312,35 +314,44 @@ export function resizeVideoTimelineBlock(
       : segment.endUs;
   if (startUs === segment.startUs && endUs === segment.endUs) return normalized;
 
-  return normalizeVideoEdit(
-    {
-      ...normalized,
-      [collectionName]: collection.map((candidate) =>
-        candidate.id === blockId
-          ? {
-              ...candidate,
-              endUs,
-              startUs,
-              ...(blockKind === 'zoom' ? { source: 'user' } : {}),
-            }
-          : candidate,
-      ),
-    },
-    duration,
-  );
+  const updatedCollection = collection
+    .map((candidate) => {
+      if (candidate.id !== blockId) return candidate;
+      if (blockKind !== 'zoom') return { ...candidate, endUs, startUs };
+      const { sourceFocusX: _sfx, sourceFocusY: _sfy, ...rest } = candidate;
+      return {
+        ...rest,
+        confidence: 1,
+        endUs,
+        source: 'user',
+        startUs,
+      };
+    })
+    .sort((left, right) => left.startUs - right.startUs || left.endUs - right.endUs);
+
+  return {
+    ...normalized,
+    [collectionName]: updatedCollection,
+  };
 }
 
-export function selectedVideoDurationUs(edit = {}, durationUs = 0) {
-  const normalized = normalizeVideoEdit(edit, durationUs);
+export function selectedVideoDurationUs(edit = {}, durationUs = 0, options = null) {
+  const normalized = options?.normalized ? edit : normalizeVideoEdit(edit, durationUs);
   return Math.round((normalized.trimEndUs - normalized.trimStartUs) / normalized.speed);
 }
 
-export function videoZoomAt(edit = {}, durationUs = 0, timestampUs = 0) {
-  const normalized = normalizeVideoEdit(edit, durationUs);
+export function videoZoomAt(edit = {}, durationUs = 0, timestampUs = 0, options = null) {
+  const normalized = options?.normalized ? edit : normalizeVideoEdit(edit, durationUs);
   const timestamp = clamp(microseconds(timestampUs), 0, microseconds(durationUs));
-  const segment = normalized.zoomSegments.find(
-    (candidate) => timestamp >= candidate.startUs && timestamp <= candidate.endUs,
-  );
+  const segments = normalized.zoomSegments;
+  let segment = null;
+  for (let index = 0; index < segments.length; index++) {
+    const candidate = segments[index];
+    if (timestamp >= candidate.startUs && timestamp <= candidate.endUs) {
+      segment = candidate;
+      break;
+    }
+  }
   if (!segment) return { active: false, focusX: 0.5, focusY: 0.5, scale: 1, source: 'user' };
 
   const duration = segment.endUs - segment.startUs;
@@ -373,10 +384,11 @@ export function videoSourceTransformAt(
   timestampUs = 0,
   width = 0,
   height = 0,
+  options = null,
 ) {
   const sourceWidth = Math.max(0, finiteNumber(width, 0));
   const sourceHeight = Math.max(0, finiteNumber(height, 0));
-  const zoom = videoZoomAt(edit, durationUs, timestampUs);
+  const zoom = videoZoomAt(edit, durationUs, timestampUs, options);
   const scaledWidth = sourceWidth * zoom.scale;
   const scaledHeight = sourceHeight * zoom.scale;
   return {

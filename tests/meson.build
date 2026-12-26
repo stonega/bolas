@@ -68,6 +68,13 @@ test(
 )
 
 test(
+  'video-timeline-cache',
+  gjs,
+  args: ['-m', files('test-video-timeline-cache.js')],
+  suite: 'unit',
+)
+
+test(
   'video-frame-coalescer',
   gjs,
   args: ['-m', files('test-video-frame-coalescer.js')],

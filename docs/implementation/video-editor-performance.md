@@ -18,19 +18,35 @@ reconciles forward when a newer backend timestamp arrives. Pause and seek states
 still use the exact media or requested timestamp.
 The update does not normalize
 the complete timeline model, synchronize unrelated controls, reset widget
-allocations, or repaint the background. Full preview layout and Cairo backdrop
+allocations, or repaint the background: `VideoEditorView` passes
+`{ normalized: true }` to `videoSourceTransformAt()`, `resizeVideoTimelineBlock()`,
+and `VideoTimeline.setTimeline()` for edits it already normalized while keeping
+the public `normalizeVideoEdit()` API defensive against arbitrary or mutated
+inputs. Full preview layout and Cairo backdrop
 painting occur only when source geometry or share-canvas settings change.
 The composed canvas is contain-fitted against the complete preview allocation
 without an additional outer inset; presentation padding applies only between
 the canvas edge and the imported recording.
-Recording transforms and blur regions are keyed so unchanged effect state does
-not replace the GSK transform or invalidate the video render node.
+Recording transforms are keyed and `VideoEffectPicture.setBlurRegions()`
+compares blur region fields directly without allocating or stringifying when
+unchanged, so unchanged effect state does not replace the GSK transform or
+invalidate the video render node.
+
+`VideoTimeline` caches its static layers (background, ruler, lane troughs,
+video/audio clips, waveform bars, effect blocks, hints, and focus outline) onto
+a DPI-scaled offscreen `Cairo.ImageSurface` (`TimelineLayerCache`) that rebuilds
+only when timeline edits, selection, focus, size, or scale factor change.
+Playhead-only ticks blit the cached surface and paint only the playhead line and
+indicator, skipping `queue_draw()` when the playhead shifts by less than
+`0.25 px`.
 
 Direct blur-region drag updates use their own latest-value frame coalescer.
 Pointer motion is converted from preview pixels to normalized source-video
-coordinates immediately, but edit normalization, timeline repainting, and the
+coordinates immediately, but edit updates, timeline repainting, and the
 effect-aware picture update run at most once per display frame. Releasing the
-pointer flushes the final geometry so no last movement is lost.
+pointer flushes the final geometry so no last movement is lost. Pointer hover
+cursor updates in both `VideoTimeline` and `VideoEditorView` cache the active
+cursor name so unchanged motion events do not call `set_cursor_from_name()`.
 
 Trim dragging combines edit normalization and seeking into one synchronization
 pass. `GtkMediaStream` seeks may finish asynchronously, so the requested target
@@ -38,16 +54,34 @@ remains the visible playhead while GTK reports an active seek. A later media
 notification reconciles the preview with the stream timestamp.
 
 Timed-block edge dragging uses the same latest-value coalescer. Each presented
-resize normalizes the affected segment once, redraws the timeline, and refreshes
+resize updates only the affected block, redraws the timeline, and refreshes
 only the active caption, blur, or zoom preview state. Resizing a generated
 input-focus block makes it a user-owned edit so a later automatic-focus scan
 cannot replace the deliberate range.
 
-Automatic input-focus analysis reads each sampled PGM frame through
-`Gio.File.load_contents_async()`. Pixel comparison remains deliberately bounded
-to one 320-pixel-wide frame pair after each asynchronous read, preventing the
-analysis queue from performing synchronous disk I/O in a repeating GTK idle
-callback. FFmpeg remains limited to one decoding thread and 480 frames.
+Automatic input-focus analysis streams sampled grayscale PGM frames directly
+from FFmpeg's stdout (`-f image2pipe -vcodec pgm pipe:1`) with bounded decoding
+threads (`min(4, CPUs)`), `flags=fast_bilinear` downscaling, and a 480-frame
+cap—eliminating temporary disk files and synchronous directory cleanup.
+`PgmStreamParser` parses frames incrementally on `GLib.PRIORITY_DEFAULT_IDLE`
+reads, and `changedComponents()` reuses flat typed arrays with early-exit on
+whole-frame changes above 18% so analysis overlaps with FFmpeg decoding without
+stalling the GTK main loop.
+
+Video export memoizes the `availableH264Encoder()` probe, stages temporary
+share backdrop and rounded-corner mask assets asynchronously as raw RGBA pixel
+buffers (`-f rawvideo`), loops those single-frame inputs in FFmpeg memory
+(`loop=-1:size=1`, `alphamerge=eof_action=repeat`) instead of re-decoding PNGs
+30 times per second, and gates `boxblur` with `enable='between(t,...)'` so
+inactive frames skip blur work.
+
+Video thumbnail generation scales `VideoThumbnailQueue` concurrency to
+`clamp(floor(CPUs / 2), 2, 6)`, deduplicates concurrent in-flight requests by
+cache key with per-waiter cancellation safety, performs metadata/existence
+checks asynchronously, and runs cache pruning asynchronously and throttled in
+the background. Repeated video workspace saves (`Ctrl+S`) reuse the cached
+source asset when file size and mtime are unchanged, clearing the cache on
+editor disposal.
 
 `LatestFrameCoalescer` and `PlaybackClock` are independent of GTK so deterministic
 tests can verify that rapid updates schedule one frame, the newest value wins,

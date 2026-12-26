@@ -8,10 +8,15 @@ import {
 } from '../video/auto-focus.js';
 
 const SAMPLE_WIDTH = 320;
+const STREAM_CHUNK_BYTES = 65_536;
 const PGM_HEADER_DECODER = new TextDecoder();
 
 function secondsArgument(microseconds) {
   return (Math.max(0, Number(microseconds) || 0) / 1_000_000).toFixed(6);
+}
+
+function analysisThreadCount() {
+  return Math.min(4, Math.max(1, Math.floor(Number(GLib.get_num_processors?.()) || 1)));
 }
 
 function cancellationError() {
@@ -33,183 +38,243 @@ export function buildVideoAutoFocusArguments(
   const lastUs = Math.max(firstUs, Number(endUs) || 0);
   const durationUs = lastUs - firstUs;
   const sampleRate = autoFocusSampleRate(durationUs);
-  return {
-    args: [
-      ffmpegPath,
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-nostdin',
-      '-threads',
-      '1',
-      '-ss',
-      secondsArgument(firstUs),
-      '-i',
-      sourcePath,
-      '-t',
-      secondsArgument(durationUs),
-      '-map',
-      '0:v:0',
-      '-frames:v',
-      '480',
-      '-vf',
-      `fps=${sampleRate.toFixed(6)},scale=${SAMPLE_WIDTH}:-2:force_original_aspect_ratio=decrease,format=gray`,
-      '-an',
-      '-sn',
-      '-dn',
-      '-map_metadata',
-      '-1',
-      '-start_number',
-      '0',
-      '-f',
-      'image2',
-      '-vcodec',
-      'pgm',
-      '-n',
-      outputPattern,
-    ],
-    sampleRate,
-  };
+  const streaming = outputPattern === 'pipe:1' || outputPattern === '-';
+  const args = [
+    ffmpegPath,
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-nostdin',
+    '-threads',
+    String(analysisThreadCount()),
+    '-ss',
+    secondsArgument(firstUs),
+    '-i',
+    sourcePath,
+    '-t',
+    secondsArgument(durationUs),
+    '-map',
+    '0:v:0',
+    '-frames:v',
+    '480',
+    '-vf',
+    `fps=${sampleRate.toFixed(6)},scale=${SAMPLE_WIDTH}:-2:force_original_aspect_ratio=decrease:flags=fast_bilinear,format=gray`,
+    '-an',
+    '-sn',
+    '-dn',
+    '-map_metadata',
+    '-1',
+  ];
+  if (streaming) {
+    args.push('-f', 'image2pipe', '-vcodec', 'pgm', outputPattern);
+  } else {
+    args.push('-start_number', '0', '-f', 'image2', '-vcodec', 'pgm', '-n', outputPattern);
+  }
+  return { args, sampleRate };
 }
 
-function runFrameSampler(args, cancellable) {
-  if (cancellable?.is_cancelled()) return Promise.reject(cancellationError());
-
-  let process;
-  try {
-    process = Gio.Subprocess.new(args, Gio.SubprocessFlags.STDERR_PIPE);
-  } catch (_error) {
-    return Promise.reject(new Error('FFmpeg is unavailable for automatic input focus.'));
+export class PgmStreamParser {
+  constructor() {
+    this._buffer = new Uint8Array(0);
+    this._readOffset = 0;
+    this._writeOffset = 0;
   }
 
-  return new Promise((resolve, reject) => {
-    const cancellationSignalId =
-      cancellable?.connect(() => {
-        try {
-          process.force_exit();
-        } catch (_error) {
-          // The process may have exited between cancellation and this callback.
-        }
-      }) ?? 0;
-
-    process.communicate_utf8_async(null, null, (subprocess, result) => {
-      if (cancellationSignalId) cancellable.disconnect(cancellationSignalId);
-      try {
-        const [, , stderr] = subprocess.communicate_utf8_finish(result);
-        if (cancellable?.is_cancelled()) throw cancellationError();
-        if (!subprocess.get_successful()) {
-          const detail = String(stderr ?? '')
-            .trim()
-            .split('\n')
-            .slice(-3)
-            .join(' ');
-          throw new Error(
-            detail
-              ? `Could not analyze the video: ${detail}`
-              : 'FFmpeg could not sample frames for automatic input focus.',
-          );
-        }
-        resolve(true);
-      } catch (error) {
-        reject(cancellable?.is_cancelled() ? cancellationError() : error);
+  push(chunk) {
+    if (!chunk?.length) return [];
+    const available = this._writeOffset - this._readOffset;
+    const required = available + chunk.length;
+    if (this._buffer.length - this._writeOffset < chunk.length) {
+      if (this._buffer.length >= required) {
+        this._buffer.copyWithin(0, this._readOffset, this._writeOffset);
+        this._writeOffset = available;
+        this._readOffset = 0;
+      } else {
+        let capacity = Math.max(STREAM_CHUNK_BYTES, this._buffer.length * 2);
+        while (capacity < required) capacity *= 2;
+        const grown = new Uint8Array(capacity);
+        if (available > 0) grown.set(this._buffer.subarray(this._readOffset, this._writeOffset), 0);
+        this._buffer = grown;
+        this._writeOffset = available;
+        this._readOffset = 0;
       }
-    });
-  });
-}
-
-function loadFrameBytes(path, cancellable) {
-  const file = Gio.File.new_for_path(path);
-  return new Promise((resolve, reject) => {
-    file.load_contents_async(cancellable, (source, result) => {
-      try {
-        const [loaded, bytes] = source.load_contents_finish(result);
-        if (!loaded) throw new Error('Could not read an automatic-focus analysis frame.');
-        resolve(bytes);
-      } catch (error) {
-        reject(cancellable?.is_cancelled() ? cancellationError() : error);
-      }
-    });
-  });
-}
-
-async function pgmFrame(path, timestampUs, cancellable) {
-  const bytes = await loadFrameBytes(path, cancellable);
-  let cursor = 0;
-  const token = () => {
-    while (cursor < bytes.length) {
-      if (bytes[cursor] === 35) {
-        while (cursor < bytes.length && bytes[cursor] !== 10) cursor++;
-      } else if (bytes[cursor] <= 32) cursor++;
-      else break;
     }
-    const start = cursor;
-    while (cursor < bytes.length && bytes[cursor] > 32) cursor++;
-    return PGM_HEADER_DECODER.decode(bytes.subarray(start, cursor));
-  };
-  if (token() !== 'P5') throw new Error('FFmpeg returned an unsupported analysis frame.');
-  const width = Number(token());
-  const height = Number(token());
-  const maximum = Number(token());
-  if (!Number.isInteger(width) || !Number.isInteger(height) || maximum !== 255)
-    throw new Error('FFmpeg returned an invalid analysis frame.');
-  if (bytes[cursor] === 13 && bytes[cursor + 1] === 10) cursor += 2;
-  else if (bytes[cursor] <= 32) cursor++;
-  const data = bytes.subarray(cursor);
-  if (data.length !== width * height)
-    throw new Error('FFmpeg returned an incomplete analysis frame.');
-  return { data, height, timestampUs, width };
+    this._buffer.set(chunk, this._writeOffset);
+    this._writeOffset += chunk.length;
+
+    const frames = [];
+    while (true) {
+      const frame = this._tryParseNext();
+      if (!frame) break;
+      frames.push(frame);
+    }
+    if (this._readOffset === this._writeOffset) {
+      this._readOffset = 0;
+      this._writeOffset = 0;
+    }
+    return frames;
+  }
+
+  finish() {
+    if (this._writeOffset > this._readOffset) {
+      let cursor = this._readOffset;
+      while (cursor < this._writeOffset && this._buffer[cursor] <= 32) cursor++;
+      if (cursor < this._writeOffset)
+        throw new Error('FFmpeg returned an incomplete analysis frame.');
+    }
+    this._readOffset = 0;
+    this._writeOffset = 0;
+  }
+
+  _tryParseNext() {
+    const buf = this._buffer;
+    const end = this._writeOffset;
+    let cursor = this._readOffset;
+
+    const readToken = () => {
+      while (cursor < end) {
+        if (buf[cursor] === 35) {
+          while (cursor < end && buf[cursor] !== 10) cursor++;
+          if (cursor >= end) return null;
+          cursor++;
+        } else if (buf[cursor] <= 32) {
+          cursor++;
+        } else {
+          break;
+        }
+      }
+      if (cursor >= end) return null;
+      const start = cursor;
+      while (cursor < end && buf[cursor] > 32) cursor++;
+      if (cursor >= end) return null;
+      return PGM_HEADER_DECODER.decode(buf.subarray(start, cursor));
+    };
+
+    const magic = readToken();
+    if (magic === null) return null;
+    if (magic !== 'P5') throw new Error('FFmpeg returned an unsupported analysis frame.');
+
+    const widthToken = readToken();
+    if (widthToken === null) return null;
+    const heightToken = readToken();
+    if (heightToken === null) return null;
+    const maximumToken = readToken();
+    if (maximumToken === null) return null;
+
+    const width = Number(widthToken);
+    const height = Number(heightToken);
+    const maximum = Number(maximumToken);
+    if (
+      !Number.isInteger(width) ||
+      width < 1 ||
+      !Number.isInteger(height) ||
+      height < 1 ||
+      maximum !== 255
+    )
+      throw new Error('FFmpeg returned an invalid analysis frame.');
+
+    if (buf[cursor] === 13) {
+      if (cursor + 1 >= end) return null;
+      cursor += buf[cursor + 1] === 10 ? 2 : 1;
+    } else if (buf[cursor] <= 32) {
+      cursor++;
+    } else {
+      throw new Error('FFmpeg returned an invalid analysis frame.');
+    }
+
+    const byteCount = width * height;
+    if (end - cursor < byteCount) return null;
+
+    const data = buf.slice(cursor, cursor + byteCount);
+    this._readOffset = cursor + byteCount;
+    return { data, height, width };
+  }
 }
 
-function sampledFramePaths(directoryPath) {
-  const directory = Gio.File.new_for_path(directoryPath);
-  const enumerator = directory.enumerate_children(
-    `${Gio.FILE_ATTRIBUTE_STANDARD_NAME},${Gio.FILE_ATTRIBUTE_STANDARD_TYPE}`,
-    Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
-    null,
-  );
-  const paths = [];
+async function readErrorTail(stream) {
+  let tail = '';
+  const decoder = new TextDecoder();
   try {
-    for (let info = enumerator.next_file(null); info; info = enumerator.next_file(null)) {
-      if (info.get_file_type() !== Gio.FileType.REGULAR || !info.get_name().endsWith('.pgm'))
-        continue;
-      paths.push(GLib.build_filenamev([directoryPath, info.get_name()]));
+    while (true) {
+      const bytes = await new Promise((resolve, reject) => {
+        stream.read_bytes_async(4096, GLib.PRIORITY_DEFAULT, null, (source, result) => {
+          try {
+            resolve(source.read_bytes_finish(result).toArray());
+          } catch (error) {
+            reject(error);
+          }
+        });
+      });
+      if (!bytes.length) return tail;
+      tail = (tail + decoder.decode(bytes)).slice(-2048);
     }
   } finally {
-    enumerator.close(null);
-  }
-  return paths.sort();
-}
-
-async function analyzeSampledFrames(paths, sampleRate, startUs, endUs, cancellable) {
-  let previous = null;
-  const observations = [];
-  for (let index = 0; index < paths.length; index++) {
-    if (cancellable?.is_cancelled()) throw cancellationError();
-    const timestampUs = Math.min(endUs, startUs + Math.round((index / sampleRate) * 1_000_000));
-    const current = await pgmFrame(paths[index], timestampUs, cancellable);
-    if (previous) {
-      observations.push({
-        activity: detectFrameInputActivity(previous, current),
-        endUs: current.timestampUs,
-        startUs: previous.timestampUs,
-      });
+    try {
+      stream.close(null);
+    } catch {
+      // Stream may already be closed after cancellation.
     }
-    previous = current;
   }
-  return inputFocusSegmentsFromActivities(observations, {
-    trimEndUs: endUs,
-    trimStartUs: startUs,
-  });
 }
 
-function removeAnalysisDirectory(directoryPath) {
-  if (!directoryPath || !GLib.file_test(directoryPath, GLib.FileTest.IS_DIR)) return;
+async function streamAndAnalyzeFrames(stream, sampleRate, startUs, endUs, cancellable) {
+  const parser = new PgmStreamParser();
+  const observations = [];
+  let previous = null;
+  let frameIndex = 0;
+
   try {
-    for (const path of sampledFramePaths(directoryPath)) Gio.File.new_for_path(path).delete(null);
-    Gio.File.new_for_path(directoryPath).delete(null);
-  } catch (_error) {
-    // Cleanup is best effort and must not replace the analysis result or original error.
+    while (true) {
+      if (cancellable?.is_cancelled()) throw cancellationError();
+      const chunk = await new Promise((resolve, reject) => {
+        stream.read_bytes_async(
+          STREAM_CHUNK_BYTES,
+          GLib.PRIORITY_DEFAULT_IDLE,
+          cancellable,
+          (source, result) => {
+            try {
+              resolve(source.read_bytes_finish(result).toArray());
+            } catch (error) {
+              reject(cancellable?.is_cancelled() ? cancellationError() : error);
+            }
+          },
+        );
+      });
+      if (!chunk.length) break;
+
+      for (const parsed of parser.push(chunk)) {
+        if (cancellable?.is_cancelled()) throw cancellationError();
+        const timestampUs = Math.min(
+          endUs,
+          startUs + Math.round((frameIndex / sampleRate) * 1_000_000),
+        );
+        frameIndex++;
+        const current = {
+          data: parsed.data,
+          height: parsed.height,
+          timestampUs,
+          width: parsed.width,
+        };
+        if (previous) {
+          observations.push({
+            activity: detectFrameInputActivity(previous, current),
+            endUs: current.timestampUs,
+            startUs: previous.timestampUs,
+          });
+        }
+        previous = current;
+      }
+    }
+    parser.finish();
+  } finally {
+    try {
+      stream.close(null);
+    } catch {
+      // Stream may already be closed after cancellation.
+    }
   }
+
+  return { frameCount: frameIndex, observations };
 }
 
 export async function analyzeVideoInputFocus({
@@ -230,29 +295,80 @@ export async function analyzeVideoInputFocus({
   if (!Gio.File.new_for_path(inputPath).query_exists(cancellable))
     throw new Error('The source video is no longer available.');
 
-  const directoryPath = GLib.build_filenamev([
-    GLib.get_tmp_dir(),
-    `bolas-auto-focus-${GLib.uuid_string_random()}`,
-  ]);
-  if (GLib.mkdir_with_parents(directoryPath, 0o700) !== 0)
-    throw new Error('Could not create the private automatic-focus workspace.');
-  if (GLib.chmod(directoryPath, 0o700) !== 0) {
-    removeAnalysisDirectory(directoryPath);
-    throw new Error('Could not secure the automatic-focus workspace.');
-  }
-
-  const outputPattern = GLib.build_filenamev([directoryPath, '%06d.pgm']);
-  const { args, sampleRate } = buildVideoAutoFocusArguments(inputPath, outputPattern, {
+  const { args, sampleRate } = buildVideoAutoFocusArguments(inputPath, 'pipe:1', {
     endUs: lastUs,
     ffmpegPath,
     startUs: firstUs,
   });
+
+  let process;
   try {
-    await runFrameSampler(args, cancellable);
-    const paths = sampledFramePaths(directoryPath);
-    if (paths.length < 2) return [];
-    return await analyzeSampledFrames(paths, sampleRate, firstUs, lastUs, cancellable);
+    process = Gio.Subprocess.new(
+      args,
+      Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+    );
+  } catch (_error) {
+    throw new Error('FFmpeg is unavailable for automatic input focus.');
+  }
+
+  const stop = () => {
+    try {
+      process.force_exit();
+    } catch (_error) {
+      // The process may have exited between cancellation and this callback.
+    }
+  };
+  const cancelId = cancellable?.connect(stop) ?? 0;
+  const guard = (promise) =>
+    promise.catch((error) => {
+      stop();
+      throw error;
+    });
+
+  try {
+    const results = await Promise.allSettled([
+      guard(
+        streamAndAnalyzeFrames(process.get_stdout_pipe(), sampleRate, firstUs, lastUs, cancellable),
+      ),
+      guard(readErrorTail(process.get_stderr_pipe())),
+      new Promise((resolve, reject) => {
+        process.wait_async(null, (subprocess, result) => {
+          try {
+            resolve(subprocess.wait_finish(result));
+          } catch (error) {
+            reject(error);
+          }
+        });
+      }),
+    ]);
+
+    if (cancellable?.is_cancelled()) throw cancellationError();
+
+    const stderrText = results[1].status === 'fulfilled' ? results[1].value : '';
+    if (!process.get_successful()) {
+      const detail = String(stderrText ?? '')
+        .trim()
+        .split('\n')
+        .slice(-3)
+        .join(' ');
+      throw new Error(
+        detail
+          ? `Could not analyze the video: ${detail}`
+          : 'FFmpeg could not sample frames for automatic input focus.',
+      );
+    }
+
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+    }
+
+    const { frameCount, observations } = results[0].value;
+    if (frameCount < 2) return [];
+    return inputFocusSegmentsFromActivities(observations, {
+      trimEndUs: lastUs,
+      trimStartUs: firstUs,
+    });
   } finally {
-    removeAnalysisDirectory(directoryPath);
+    if (cancelId) cancellable.disconnect(cancelId);
   }
 }

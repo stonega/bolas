@@ -3,10 +3,18 @@ import GLib from 'gi://GLib?version=2.0';
 
 import { APP_ID } from '../config.js';
 
-const DEFAULT_MAX_CONCURRENT = 2;
+export const DEFAULT_MAX_CONCURRENT = Math.min(
+  6,
+  Math.max(2, Math.floor((Number(GLib.get_num_processors?.()) || 4) / 2)),
+);
 const DEFAULT_THUMBNAIL_TIMESTAMP_US = 250_000;
 const MAX_CACHE_ENTRIES = 256;
+const PRUNE_THROTTLE_US = 30_000_000;
 const WORKSPACE_COVER_END_GUARD_US = 100_000;
+
+const inFlightThumbnails = new Map();
+const lastPrunedAtUs = new Map();
+const pruningDirectories = new Set();
 
 function cancellationError() {
   const error = new Error('Video thumbnail generation was cancelled.');
@@ -116,8 +124,6 @@ export function buildVideoThumbnailArguments(
     'image2',
     '-vcodec',
     'png',
-    '-threads',
-    '1',
     '-n',
     outputPath,
   ];
@@ -158,46 +164,148 @@ function runThumbnailProcess(args, cancellable) {
   });
 }
 
-function sourceMetadata(source, modifiedTime, fileSize, cancellable) {
-  if (modifiedTime !== null && fileSize !== null) return { fileSize, modifiedTime };
+function queryInfoAsync(file, attributes, cancellable) {
+  return new Promise((resolve, reject) => {
+    file.query_info_async(
+      attributes,
+      Gio.FileQueryInfoFlags.NONE,
+      GLib.PRIORITY_DEFAULT,
+      cancellable,
+      (source, result) => {
+        try {
+          resolve(source.query_info_finish(result));
+        } catch (error) {
+          reject(cancellable?.is_cancelled() ? cancellationError() : error);
+        }
+      },
+    );
+  });
+}
 
-  const info = source.query_info(
-    `${Gio.FILE_ATTRIBUTE_STANDARD_SIZE},${Gio.FILE_ATTRIBUTE_TIME_MODIFIED}`,
-    Gio.FileQueryInfoFlags.NONE,
-    cancellable,
-  );
+async function fileExistsAsync(file, cancellable) {
+  try {
+    await queryInfoAsync(file, Gio.FILE_ATTRIBUTE_STANDARD_TYPE, cancellable);
+    return true;
+  } catch (error) {
+    if (isVideoThumbnailCancellation(error)) throw error;
+    if (error?.matches?.(Gio.io_error_quark(), Gio.IOErrorEnum.NOT_FOUND)) return false;
+    return file.query_exists(cancellable);
+  }
+}
+
+async function sourceMetadataAsync(source, modifiedTime, fileSize, cancellable) {
+  const needsSize = fileSize === null;
+  const needsModified = modifiedTime === null;
+  const attributes =
+    needsSize || needsModified
+      ? `${Gio.FILE_ATTRIBUTE_STANDARD_SIZE},${Gio.FILE_ATTRIBUTE_TIME_MODIFIED}`
+      : Gio.FILE_ATTRIBUTE_STANDARD_TYPE;
+  let info;
+  try {
+    info = await queryInfoAsync(source, attributes, cancellable);
+  } catch (error) {
+    if (isVideoThumbnailCancellation(error)) throw error;
+    if (error?.matches?.(Gio.io_error_quark(), Gio.IOErrorEnum.NOT_FOUND))
+      throw new Error('The recording is no longer available.');
+    throw error;
+  }
   return {
-    fileSize: fileSize ?? Number(info.get_size()),
-    modifiedTime:
-      modifiedTime ?? Number(info.get_attribute_uint64(Gio.FILE_ATTRIBUTE_TIME_MODIFIED)),
+    fileSize: needsSize ? Number(info.get_size()) : fileSize,
+    modifiedTime: needsModified
+      ? Number(info.get_attribute_uint64(Gio.FILE_ATTRIBUTE_TIME_MODIFIED))
+      : modifiedTime,
   };
 }
 
-function pruneThumbnailCache(directoryPath, keepPath, maxEntries = MAX_CACHE_ENTRIES) {
+function enumerateChildrenAsync(directory, attributes) {
+  return new Promise((resolve, reject) => {
+    directory.enumerate_children_async(
+      attributes,
+      Gio.FileQueryInfoFlags.NONE,
+      GLib.PRIORITY_LOW,
+      null,
+      (source, result) => {
+        try {
+          resolve(source.enumerate_children_finish(result));
+        } catch (error) {
+          reject(error);
+        }
+      },
+    );
+  });
+}
+
+function nextFilesAsync(enumerator, count = 64) {
+  return new Promise((resolve, reject) => {
+    enumerator.next_files_async(count, GLib.PRIORITY_LOW, null, (source, result) => {
+      try {
+        resolve(source.next_files_finish(result));
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
+}
+
+function deleteFileAsync(file) {
+  return new Promise((resolve) => {
+    file.delete_async(GLib.PRIORITY_LOW, null, (source, result) => {
+      try {
+        source.delete_finish(result);
+      } catch (_error) {
+        // Cache pruning is best effort and must not fail thumbnail generation.
+      }
+      resolve();
+    });
+  });
+}
+
+async function pruneThumbnailCacheAsync(directoryPath, keepPath, maxEntries = MAX_CACHE_ENTRIES) {
+  if (pruningDirectories.has(directoryPath)) return;
+  const nowUs = GLib.get_monotonic_time();
+  const previousUs = lastPrunedAtUs.get(directoryPath);
+  if (previousUs !== undefined && nowUs - previousUs < PRUNE_THROTTLE_US) return;
+
+  pruningDirectories.add(directoryPath);
+  lastPrunedAtUs.set(directoryPath, nowUs);
+
   let enumerator;
   try {
     const directory = Gio.File.new_for_path(directoryPath);
-    enumerator = directory.enumerate_children(
+    enumerator = await enumerateChildrenAsync(
+      directory,
       `${Gio.FILE_ATTRIBUTE_STANDARD_NAME},${Gio.FILE_ATTRIBUTE_STANDARD_TYPE},${Gio.FILE_ATTRIBUTE_TIME_MODIFIED}`,
-      Gio.FileQueryInfoFlags.NONE,
-      null,
     );
     const entries = [];
-    for (let info = enumerator.next_file(null); info; info = enumerator.next_file(null)) {
-      const name = info.get_name();
-      if (info.get_file_type() !== Gio.FileType.REGULAR || !name.endsWith('.png')) continue;
-      entries.push({
-        modifiedTime: Number(info.get_attribute_uint64(Gio.FILE_ATTRIBUTE_TIME_MODIFIED)),
-        path: GLib.build_filenamev([directoryPath, name]),
-      });
+    while (true) {
+      const batch = await nextFilesAsync(enumerator, 64);
+      if (!batch.length) break;
+      for (const info of batch) {
+        const name = info.get_name();
+        if (
+          info.get_file_type() !== Gio.FileType.REGULAR ||
+          name.startsWith('.') ||
+          !name.endsWith('.png')
+        )
+          continue;
+        entries.push({
+          modifiedTime: Number(info.get_attribute_uint64(Gio.FILE_ATTRIBUTE_TIME_MODIFIED)),
+          path: GLib.build_filenamev([directoryPath, name]),
+        });
+      }
     }
+    if (entries.length <= maxEntries) return;
     entries.sort((left, right) => right.modifiedTime - left.modifiedTime);
-    for (const entry of entries.slice(maxEntries)) {
-      if (entry.path !== keepPath) Gio.File.new_for_path(entry.path).delete(null);
-    }
+    await Promise.all(
+      entries
+        .slice(maxEntries)
+        .filter((entry) => entry.path !== keepPath)
+        .map((entry) => deleteFileAsync(Gio.File.new_for_path(entry.path))),
+    );
   } catch (_error) {
     // Cache pruning is best effort and must not hide an otherwise valid preview.
   } finally {
+    pruningDirectories.delete(directoryPath);
     try {
       enumerator?.close(null);
     } catch (_error) {
@@ -206,42 +314,24 @@ function pruneThumbnailCache(directoryPath, keepPath, maxEntries = MAX_CACHE_ENT
   }
 }
 
-export async function generateVideoThumbnail({
-  appId = APP_ID,
-  cacheDirectory = GLib.get_user_cache_dir(),
-  cancellable = null,
-  ffmpegPath = 'ffmpeg',
-  fileSize = null,
-  modifiedTime = null,
-  sourcePath,
-  timestampUs = DEFAULT_THUMBNAIL_TIMESTAMP_US,
-}) {
-  const inputPath = String(sourcePath ?? '');
-  if (!inputPath || !GLib.path_is_absolute(inputPath))
-    throw new Error('Choose a local recording for its preview.');
-  if (cancellable?.is_cancelled()) throw cancellationError();
-
-  const source = Gio.File.new_for_path(inputPath);
-  if (!source.query_exists(cancellable)) throw new Error('The recording is no longer available.');
-  const metadata = sourceMetadata(source, modifiedTime, fileSize, cancellable);
-  const outputPath = videoThumbnailCachePath(inputPath, {
-    appId,
-    cacheDirectory,
-    ...metadata,
-    timestampUs,
-  });
-  const output = Gio.File.new_for_path(outputPath);
-  if (output.query_exists(cancellable)) return outputPath;
-
+async function generateThumbnailToCache(
+  inputPath,
+  outputPath,
+  ffmpegPath,
+  timestampUs,
+  cancellable,
+  runProcess,
+) {
   const directory = GLib.path_get_dirname(outputPath);
   if (GLib.mkdir_with_parents(directory, 0o700) !== 0)
     throw new Error('Could not create the private video preview cache.');
   if (GLib.chmod(directory, 0o700) !== 0)
     throw new Error('Could not secure the private video preview cache.');
 
+  const output = Gio.File.new_for_path(outputPath);
   const temporaryPath = GLib.build_filenamev([directory, `.${GLib.uuid_string_random()}.tmp.png`]);
   try {
-    await runThumbnailProcess(
+    await runProcess(
       buildVideoThumbnailArguments(inputPath, temporaryPath, ffmpegPath, { timestampUs }),
       cancellable,
     );
@@ -252,11 +342,99 @@ export async function generateVideoThumbnail({
     } catch (error) {
       if (!error.matches?.(Gio.io_error_quark(), Gio.IOErrorEnum.EXISTS)) throw error;
     }
-    pruneThumbnailCache(directory, outputPath);
+    pruneThumbnailCacheAsync(directory, outputPath);
     return outputPath;
   } finally {
     if (GLib.file_test(temporaryPath, GLib.FileTest.EXISTS)) GLib.unlink(temporaryPath);
   }
+}
+
+function awaitInFlightEntry(entry, cancellable) {
+  if (cancellable?.is_cancelled()) return Promise.reject(cancellationError());
+  entry.waiters++;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let cancelId = 0;
+
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      if (cancelId) {
+        cancellable.disconnect(cancelId);
+        cancelId = 0;
+      }
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      callback(value);
+    };
+
+    if (cancellable) {
+      cancelId = cancellable.connect(() => {
+        cancelId = 0;
+        finish(reject, cancellationError());
+        if (entry.waiters === 0) entry.internalCancellable.cancel();
+      });
+    }
+
+    entry.promise.then(
+      (result) => finish(resolve, result),
+      (error) => finish(reject, error),
+    );
+  });
+}
+
+export async function generateVideoThumbnail({
+  appId = APP_ID,
+  cacheDirectory = GLib.get_user_cache_dir(),
+  cancellable = null,
+  ffmpegPath = 'ffmpeg',
+  fileSize = null,
+  modifiedTime = null,
+  runProcess = runThumbnailProcess,
+  sourcePath,
+  timestampUs = DEFAULT_THUMBNAIL_TIMESTAMP_US,
+}) {
+  const inputPath = String(sourcePath ?? '');
+  if (!inputPath || !GLib.path_is_absolute(inputPath))
+    throw new Error('Choose a local recording for its preview.');
+  if (cancellable?.is_cancelled()) throw cancellationError();
+
+  const source = Gio.File.new_for_path(inputPath);
+  const metadata = await sourceMetadataAsync(source, modifiedTime, fileSize, cancellable);
+  if (cancellable?.is_cancelled()) throw cancellationError();
+
+  const outputPath = videoThumbnailCachePath(inputPath, {
+    appId,
+    cacheDirectory,
+    ...metadata,
+    timestampUs,
+  });
+  const output = Gio.File.new_for_path(outputPath);
+  if (await fileExistsAsync(output, cancellable)) return outputPath;
+
+  let entry = inFlightThumbnails.get(outputPath);
+  if (!entry) {
+    const internalCancellable = new Gio.Cancellable();
+    const nextEntry = {
+      internalCancellable,
+      promise: null,
+      waiters: 0,
+    };
+    nextEntry.promise = generateThumbnailToCache(
+      inputPath,
+      outputPath,
+      ffmpegPath,
+      timestampUs,
+      internalCancellable,
+      runProcess,
+    ).finally(() => {
+      if (inFlightThumbnails.get(outputPath) === nextEntry) inFlightThumbnails.delete(outputPath);
+    });
+    inFlightThumbnails.set(outputPath, nextEntry);
+    entry = nextEntry;
+  }
+
+  return awaitInFlightEntry(entry, cancellable);
 }
 
 export class VideoThumbnailQueue {

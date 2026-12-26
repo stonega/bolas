@@ -69,6 +69,7 @@ export function normalizeVideoWorkspace(value) {
 export function createVideoWorkspace({
   edit = {},
   session = {},
+  sourceAsset = null,
   sourceBytes,
   sourceMetadata = {},
 }) {
@@ -88,7 +89,7 @@ export function createVideoWorkspace({
     kind: 'video',
     createdWith: APP_VERSION,
     source: {
-      asset: createWorkspaceAsset(sourceBytes, { mediaType: originalMimeType }),
+      asset: sourceAsset ?? createWorkspaceAsset(sourceBytes, { mediaType: originalMimeType }),
       displayName: workspaceCleanString(sourceMetadata.displayName, 'Video', 255),
       durationUs,
       height: workspacePositiveInteger(sourceMetadata.height, 'Workspace source height'),

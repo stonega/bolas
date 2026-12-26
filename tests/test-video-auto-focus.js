@@ -1,6 +1,6 @@
 import System from 'system';
 
-import { buildVideoAutoFocusArguments } from '../src/services/video-auto-focus.js';
+import { buildVideoAutoFocusArguments, PgmStreamParser } from '../src/services/video-auto-focus.js';
 import { autoFocusSampleRate, detectInputFocusSegments } from '../src/video/auto-focus.js';
 
 function assert(condition, message) {
@@ -68,6 +68,52 @@ try {
     sample.args.some((argument) => argument.includes('scale=320:')),
     'analysis frames must be downscaled before inspection',
   );
+  const streamedSample = buildVideoAutoFocusArguments('/video.webm', 'pipe:1', {
+    endUs: 10_000_000,
+    startUs: 1_000_000,
+  });
+  assert(
+    streamedSample.args.includes('image2pipe') && streamedSample.args.at(-1) === 'pipe:1',
+    'streaming auto-focus must pipe PGM frames directly over stdout',
+  );
+
+  // Verify PgmStreamParser handles comments, CRLF, and arbitrary byte-split chunks.
+  const encoder = new TextEncoder();
+  const frameAHeader = encoder.encode('P5\n# synthetic comment\n4 2\r\n255\r\n');
+  const frameABody = new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80]);
+  const frameBHeader = encoder.encode('P5 4 2 255\n');
+  const frameBBody = new Uint8Array([80, 70, 60, 50, 40, 30, 20, 10]);
+  const combined = new Uint8Array(
+    frameAHeader.length + frameABody.length + frameBHeader.length + frameBBody.length,
+  );
+  let offset = 0;
+  for (const part of [frameAHeader, frameABody, frameBHeader, frameBBody]) {
+    combined.set(part, offset);
+    offset += part.length;
+  }
+  const parser = new PgmStreamParser();
+  const parsedFrames = [];
+  for (let i = 0; i < combined.length; i += 3) {
+    parsedFrames.push(...parser.push(combined.subarray(i, Math.min(combined.length, i + 3))));
+  }
+  parser.finish();
+  assert(parsedFrames.length === 2, 'stream parser must decode all concatenated PGM frames');
+  assert(
+    parsedFrames[0].width === 4 &&
+      parsedFrames[0].height === 2 &&
+      parsedFrames[0].data[0] === 10 &&
+      parsedFrames[1].data[7] === 10,
+    'stream parser corrupted decoded frame pixels',
+  );
+
+  let rejectedInvalid = false;
+  try {
+    const badParser = new PgmStreamParser();
+    badParser.push(encoder.encode('P6 2 2 255\n1234'));
+  } catch {
+    rejectedInvalid = true;
+  }
+  assert(rejectedInvalid, 'stream parser must reject non-P5 PGM streams');
 
   print('video automatic input focus is valid');
   System.exit(0);

@@ -203,6 +203,44 @@ try {
     'points outside a blur region must not start movement',
   );
 
+  // Normalized fast path must match defensive path and never bypass defensive clamping on mutated edits.
+  const fastZoom = videoZoomAt(composed, duration, 2_000_000, { normalized: true });
+  assert(
+    Math.abs(fastZoom.scale - zoomMiddle.scale) < 1e-9 &&
+      fastZoom.focusX === zoomMiddle.focusX &&
+      fastZoom.focusY === zoomMiddle.focusY,
+    'normalized zoom fast path must match defensive zoom calculation',
+  );
+  const fastTransform = videoSourceTransformAt(composed, duration, 2_000_000, 160, 90, {
+    normalized: true,
+  });
+  assert(
+    Math.abs(fastTransform.x - sourceTransform.x) < 1e-9 &&
+      Math.abs(fastTransform.y - sourceTransform.y) < 1e-9 &&
+      Math.abs(fastTransform.width - sourceTransform.width) < 1e-9,
+    'normalized transform fast path must match defensive transform calculation',
+  );
+  const fastResizedZoom = resizeVideoTimelineBlock(
+    composed,
+    duration,
+    'zoom',
+    composed.zoomSegments[0].id,
+    'end',
+    4_500_000,
+    { normalized: true },
+  );
+  assert(
+    videoEditKey(fastResizedZoom, duration) === videoEditKey(resizedZoom, duration),
+    'normalized block resize fast path must produce identical normalized edit state',
+  );
+  const mutated = normalizeVideoEdit(composed, duration);
+  mutated.zoomSegments[0].scale = 99;
+  const clampedAfterMutation = videoZoomAt(mutated, duration, 2_000_000);
+  assert(
+    clampedAfterMutation.scale === 3,
+    'public videoZoomAt must stay defensive against in-place mutated edit objects',
+  );
+
   print('video edit state is valid');
   System.exit(0);
 } catch (error) {

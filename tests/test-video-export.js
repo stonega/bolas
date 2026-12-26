@@ -5,10 +5,12 @@ import GstPbutils from 'gi://GstPbutils?version=1.0';
 import System from 'system';
 
 import {
+  availableH264Encoder,
   buildVideoExportArguments,
   buildVideoFilterGraph,
   exportEditedVideo,
   isVideoExportCancellation,
+  resetH264EncoderCache,
 } from '../src/services/video-export.js';
 
 function assert(condition, message) {
@@ -303,6 +305,54 @@ try {
     graph.includes('s=160x90:fps=30'),
     'zoom must transform only the imported video dimensions',
   );
+  assert(
+    graph.includes(
+      "boxblur=luma_radius=8:luma_power=1:chroma_radius=3:chroma_power=1:enable='between(t,0.100000,0.700000)'",
+    ),
+    'blur masks must skip inactive frames with an enable expression',
+  );
+  assert(
+    graph.includes('alphamerge=eof_action=repeat') &&
+      graph.includes('loop=-1:size=1:start=0,setpts=N/(30*TB)'),
+    'share composition must loop single-frame backdrop and mask assets in memory',
+  );
+  const rawShareArgs = buildVideoExportArguments(
+    sourcePath,
+    `${composedOutputPath}.tmp`,
+    composedEdit,
+    1_200_000,
+    {
+      backdropPath: '/tmp/backdrop.raw',
+      backdropRaw: { height: 1200, width: 1600 },
+      maskPath: '/tmp/mask.raw',
+      maskRaw: { height: 784, width: 1396 },
+      sourceHeight: 90,
+      sourceWidth: 160,
+    },
+  );
+  assert(
+    !rawShareArgs.includes('-loop') &&
+      rawShareArgs.includes('rawvideo') &&
+      rawShareArgs.includes('1600x1200'),
+    'share video export must feed single-frame raw RGBA assets without re-decoding looped PNGs',
+  );
+
+  resetH264EncoderCache();
+  let encoderProbeCalls = 0;
+  const fakeProbe = async (_args, { onLine }) => {
+    encoderProbeCalls++;
+    onLine(' V..... libx264 libx264 H.264');
+  };
+  assert(
+    (await availableH264Encoder(null, { runProcess: fakeProbe })) === 'libx264',
+    'H.264 encoder probe must detect libx264',
+  );
+  assert(
+    (await availableH264Encoder(null, { runProcess: fakeProbe })) === 'libx264' &&
+      encoderProbeCalls === 1,
+    'availableH264Encoder must memoize its probe result across calls',
+  );
+  resetH264EncoderCache();
 
   await exportEditedVideo({
     durationUs: 1_200_000,

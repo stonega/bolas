@@ -5,6 +5,7 @@ import System from 'system';
 
 import {
   buildVideoThumbnailArguments,
+  DEFAULT_MAX_CONCURRENT,
   generateVideoThumbnail,
   isVideoThumbnailCancellation,
   VideoThumbnailQueue,
@@ -107,7 +108,14 @@ try {
     timestampUs: 500_000,
   });
   assert(argumentsList.includes('-frames:v'), 'thumbnail extraction must stop after one frame');
-  assert(argumentsList.includes('-threads'), 'thumbnail extraction must bound FFmpeg threads');
+  assert(
+    argumentsList.filter((argument) => argument === '-threads').length === 1,
+    'thumbnail extraction must specify -threads once',
+  );
+  assert(
+    DEFAULT_MAX_CONCURRENT >= 2 && DEFAULT_MAX_CONCURRENT <= 6,
+    'default thumbnail concurrency must stay bounded between 2 and 6',
+  );
   assert(
     argumentsList.some((argument) => argument.includes('scale=640:360')),
     'thumbnail extraction must bound preview dimensions',
@@ -192,6 +200,71 @@ try {
     'a cancelled queued thumbnail did not report cancellation',
   );
   assert(started.join(',') === 'first', 'the cancelled queued thumbnail was still started');
+
+  // Verify in-flight deduplication and per-waiter cancellation safety.
+  let dedupSpawns = 0;
+  let releaseDedup;
+  let internalCancelled = false;
+  const dedupRunProcess = (args, internalCancellable) => {
+    dedupSpawns++;
+    const outputArg = args.at(-1);
+    return new Promise((resolve, reject) => {
+      internalCancellable.connect(() => {
+        internalCancelled = true;
+        reject(new Error('cancelled'));
+      });
+      releaseDedup = () => {
+        GLib.file_set_contents(outputArg, 'png-bytes');
+        resolve(true);
+      };
+    });
+  };
+  const dedupCancellableA = new Gio.Cancellable();
+  const dedupCancellableB = new Gio.Cancellable();
+  const dedupA = generateVideoThumbnail({
+    appId: 'io.github.stonega.BolasThumbnailDedup',
+    cacheDirectory: root,
+    cancellable: dedupCancellableA,
+    runProcess: dedupRunProcess,
+    sourcePath,
+    timestampUs: 750_000,
+    ...metadata,
+  }).then(
+    () => null,
+    (error) => error,
+  );
+  const dedupB = generateVideoThumbnail({
+    appId: 'io.github.stonega.BolasThumbnailDedup',
+    cacheDirectory: root,
+    cancellable: dedupCancellableB,
+    runProcess: dedupRunProcess,
+    sourcePath,
+    timestampUs: 750_000,
+    ...metadata,
+  });
+  // Allow async metadata queries to settle and enter the in-flight map.
+  await new Promise((resolve) => {
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 20, () => {
+      resolve();
+      return GLib.SOURCE_REMOVE;
+    });
+  });
+  assert(
+    dedupSpawns === 1,
+    'concurrent duplicate thumbnail requests must coalesce to one FFmpeg run',
+  );
+  dedupCancellableA.cancel();
+  assert(
+    isVideoThumbnailCancellation(await dedupA),
+    'cancelling one deduplicated waiter must cancel only that waiter',
+  );
+  assert(!internalCancelled, 'cancelling one waiter must not cancel another active waiter');
+  releaseDedup();
+  const dedupResultB = await dedupB;
+  assert(
+    GLib.file_test(dedupResultB, GLib.FileTest.EXISTS),
+    'remaining deduplicated waiter must receive the generated thumbnail',
+  );
 
   print('video thumbnail generation and queueing are valid');
 } catch (error) {

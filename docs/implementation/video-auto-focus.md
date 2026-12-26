@@ -21,20 +21,23 @@ the absence of a block is preferable to a distracting zoom.
 ## Analysis pipeline
 
 `services/video-auto-focus.js` owns file and process integration. It invokes
-FFmpeg without a shell, limits decoding to one thread, removes audio, subtitles,
-data, and metadata, and samples the trimmed interval into grayscale PGM frames.
+FFmpeg without a shell, bounds decoding to `min(4, CPUs)` threads, removes
+audio, subtitles, data, and metadata, downscales with `fast_bilinear`, and
+streams grayscale P5 PGM frames over stdout (`-f image2pipe -vcodec pgm pipe:1`).
 The sample width is 320 pixels. The sample rate is at most 4 Hz and adapts so a
 scan produces no more than 480 frames.
 
-Frames are written into a mode-0700 temporary directory. One frame pair is read
-and compared per GLib idle iteration, preventing a long scan from monopolizing
-the GTK main loop. Cancellation terminates FFmpeg, stops comparison, and uses the
-same cleanup path as success or failure.
+`PgmStreamParser` parses incoming stdout chunks asynchronously on
+`GLib.PRIORITY_DEFAULT_IDLE` and compares each decoded frame pair immediately,
+requiring zero temporary files on disk while preventing a long scan from
+monopolizing the GTK main loop. Cancellation terminates FFmpeg, closes pipes,
+and stops comparison cleanly.
 
-`video/auto-focus.js` contains deterministic, filesystem-independent geometry:
+`video/auto-focus.js` contains deterministic, filesystem-independent geometry
+backed by reusable flat typed-array scratch buffers:
 
 1. pixels with a luminance difference below 20 are ignored;
-2. whole-frame changes above 18% are rejected;
+2. whole-frame changes above 18% exit early and are rejected;
 3. nearby changed cells are grouped into components;
 4. components are grouped over time by position and sub-second gaps;
 5. at least three observations over 300 ms are required; and
@@ -45,8 +48,8 @@ retain that source point directly; ratio and padding changes only reposition the
 recording and never remap its focus. Editing a generated block converts it to a
 user-authored source-video point.
 
-No frame, source path, or detection output leaves the device. The generated PGM
-files are removed when analysis finishes and are not retained as cache.
+No frame, source path, or detection output leaves the device, and no sampled
+frames are written to disk.
 
 ## Preview and export
 

@@ -60,6 +60,8 @@ const DEFAULT_EFFECT_DURATION_US = 2_000_000;
 const BLUR_HANDLE_SIZE = 12;
 const BLUR_HANDLE_HIT_RADIUS = 12;
 const BLUR_KEYBOARD_STEP = 0.01;
+const EMPTY_BLUR_REGIONS = Object.freeze([]);
+const NORMALIZED_EDIT_OPTIONS = Object.freeze({ normalized: true });
 const VIDEO_RADIUS_CLASSES = Object.freeze([
   'video-radius-flat',
   'video-radius-small',
@@ -131,6 +133,29 @@ function sharePreviewKey(sourceWidth, sourceHeight, settings = {}) {
   ].join(':');
 }
 
+function queryFileMetadataAsync(path, cancellable) {
+  const file = Gio.File.new_for_path(path);
+  return new Promise((resolve, reject) => {
+    file.query_info_async(
+      `${Gio.FILE_ATTRIBUTE_STANDARD_SIZE},${Gio.FILE_ATTRIBUTE_TIME_MODIFIED}`,
+      Gio.FileQueryInfoFlags.NONE,
+      GLib.PRIORITY_DEFAULT,
+      cancellable,
+      (source, result) => {
+        try {
+          const info = source.query_info_finish(result);
+          resolve({
+            fileSize: Number(info.get_size()),
+            modifiedTime: Number(info.get_attribute_uint64(Gio.FILE_ATTRIBUTE_TIME_MODIFIED)),
+          });
+        } catch (error) {
+          reject(error);
+        }
+      },
+    );
+  });
+}
+
 function appendSnapshotRectangle(snapshot, color, x, y, width, height) {
   if (width <= 0 || height <= 0) return;
   const rect = new Graphene.Rect();
@@ -146,12 +171,37 @@ const VideoEffectPicture = GObject.registerClass(
     _init(options = {}) {
       super._init(options);
       this._blurRegions = [];
-      this._blurRegionsKey = '';
       this._selectedBlurRegionId = '';
     }
 
     setBlurRegions(regions = []) {
-      const normalized = regions.map((region) => ({
+      const count = regions.length;
+      if (count === this._blurRegions.length) {
+        let unchanged = true;
+        for (let index = 0; index < count; index++) {
+          const incoming = regions[index];
+          const existing = this._blurRegions[index];
+          const blur = Math.max(0, Number(incoming.blur) || 0);
+          const height = Math.max(0, Number(incoming.height) || 0);
+          const id = String(incoming.id ?? '');
+          const width = Math.max(0, Number(incoming.width) || 0);
+          const x = Math.max(0, Number(incoming.x) || 0);
+          const y = Math.max(0, Number(incoming.y) || 0);
+          if (
+            existing.id !== id ||
+            existing.x !== x ||
+            existing.y !== y ||
+            existing.width !== width ||
+            existing.height !== height ||
+            existing.blur !== blur
+          ) {
+            unchanged = false;
+            break;
+          }
+        }
+        if (unchanged) return;
+      }
+      this._blurRegions = regions.map((region) => ({
         blur: Math.max(0, Number(region.blur) || 0),
         height: Math.max(0, Number(region.height) || 0),
         id: String(region.id ?? ''),
@@ -159,10 +209,6 @@ const VideoEffectPicture = GObject.registerClass(
         x: Math.max(0, Number(region.x) || 0),
         y: Math.max(0, Number(region.y) || 0),
       }));
-      const key = JSON.stringify(normalized);
-      if (key === this._blurRegionsKey) return;
-      this._blurRegions = normalized;
-      this._blurRegionsKey = key;
       this.queue_draw();
     }
 
@@ -262,6 +308,7 @@ export const VideoEditorView = GObject.registerClass(
       this._workspacePath = null;
       this._workspaceEtag = null;
       this._workspaceSourceMetadata = null;
+      this._cachedWorkspaceSource = null;
       this._workspaceCancellable = null;
       this._workspaceSavePending = false;
       this._materializedVideoPath = null;
@@ -293,6 +340,7 @@ export const VideoEditorView = GObject.registerClass(
       this._previewVideoWidth = 0;
       this._previewVideoHeight = 0;
       this._lastVideoTransformKey = '';
+      this._lastVideoCursor = 'default';
       this._videoRadiusClass = '';
       this._requestedSeekUs = null;
       this._timeLabelText = '';
@@ -365,6 +413,7 @@ export const VideoEditorView = GObject.registerClass(
       this._mediaSignalIds = [];
       this._video?.set_paintable(null);
       this._media = null;
+      this._cachedWorkspaceSource = null;
       removeMaterializedVideoWorkspaceSource(this._materializedVideoPath);
       this._materializedVideoPath = null;
     }
@@ -573,7 +622,11 @@ export const VideoEditorView = GObject.registerClass(
 
       const motion = new Gtk.EventControllerMotion();
       motion.connect('motion', (_controller, x, y) => this._updateMaskCursor(x, y));
-      motion.connect('leave', () => this._video.set_cursor_from_name('default'));
+      motion.connect('leave', () => {
+        if (this._lastVideoCursor === 'default') return;
+        this._lastVideoCursor = 'default';
+        this._video.set_cursor_from_name('default');
+      });
       this._video.add_controller(motion);
 
       const keys = new Gtk.EventControllerKey();
@@ -655,16 +708,17 @@ export const VideoEditorView = GObject.registerClass(
     }
 
     _updateMaskCursor(x, y) {
-      if (this._busy) {
-        this._video.set_cursor_from_name('default');
-        return;
+      let cursor = 'default';
+      if (!this._busy) {
+        const interaction = this._maskInteractionAt(x, y);
+        cursor = interaction?.handle
+          ? BLUR_HANDLE_CURSORS[interaction.handle]
+          : interaction
+            ? 'move'
+            : 'default';
       }
-      const interaction = this._maskInteractionAt(x, y);
-      const cursor = interaction?.handle
-        ? BLUR_HANDLE_CURSORS[interaction.handle]
-        : interaction
-          ? 'move'
-          : 'default';
+      if (cursor === this._lastVideoCursor) return;
+      this._lastVideoCursor = cursor;
       this._video.set_cursor_from_name(cursor);
     }
 
@@ -698,8 +752,13 @@ export const VideoEditorView = GObject.registerClass(
     _applyMaskInteraction(request) {
       if (!request?.id || !request.mask) return;
       const masks = this._edit.masks.map((mask) => (mask.id === request.id ? request.mask : mask));
-      this._setEdit({ masks }, false);
-      this._timeline.setTimeline(this._durationUs, this._edit, this._timestampUs);
+      this._edit = { ...this._edit, masks };
+      this._timeline.setTimeline(
+        this._durationUs,
+        this._edit,
+        this._timestampUs,
+        NORMALIZED_EDIT_OPTIONS,
+      );
       this._updatePreviewTransform();
     }
 
@@ -1000,9 +1059,16 @@ export const VideoEditorView = GObject.registerClass(
         id,
         edge,
         timestampUs,
+        NORMALIZED_EDIT_OPTIONS,
       );
-      this._setEdit(resized, false);
-      this._timeline.setTimeline(this._durationUs, this._edit, this._timestampUs);
+      resized.share = this._shareSettings;
+      this._edit = resized;
+      this._timeline.setTimeline(
+        this._durationUs,
+        this._edit,
+        this._timestampUs,
+        NORMALIZED_EDIT_OPTIONS,
+      );
       this._updateCaptionPreview();
       this._updatePreviewTransform();
       this._syncSensitivity();
@@ -1368,7 +1434,12 @@ export const VideoEditorView = GObject.registerClass(
       this._media.set_volume(this._edit.audioVolume);
       this._syncingControls = false;
 
-      this._timeline.setTimeline(this._durationUs, this._edit, this._timestampUs);
+      this._timeline.setTimeline(
+        this._durationUs,
+        this._edit,
+        this._timestampUs,
+        NORMALIZED_EDIT_OPTIONS,
+      );
       this._updateTimeLabel();
       this._updateCaptionPreview();
       const previewKey = sharePreviewKey(
@@ -1463,9 +1534,11 @@ export const VideoEditorView = GObject.registerClass(
       const videoWidth = this._previewVideoWidth;
       const videoHeight = this._previewVideoHeight;
       if (!videoWidth || !videoHeight) return;
-      const activeMasks = this._edit.masks.filter(
-        (mask) => this._timestampUs >= mask.startUs && this._timestampUs <= mask.endUs,
-      );
+      const activeMasks = this._edit.masks.length
+        ? this._edit.masks.filter(
+            (mask) => this._timestampUs >= mask.startUs && this._timestampUs <= mask.endUs,
+          )
+        : EMPTY_BLUR_REGIONS;
       this._video.setBlurRegions(activeMasks);
       this._video.setSelectedBlurRegion(
         this._selectedEffect.kind === 'mask' ? this._selectedEffect.id : '',
@@ -1476,6 +1549,7 @@ export const VideoEditorView = GObject.registerClass(
         this._timestampUs,
         videoWidth,
         videoHeight,
+        NORMALIZED_EDIT_OPTIONS,
       );
       const transformKey = `${videoTransform.x}:${videoTransform.y}:${videoTransform.scale}`;
       if (transformKey === this._lastVideoTransformKey) return;
@@ -1645,7 +1719,19 @@ export const VideoEditorView = GObject.registerClass(
       this._media.pause();
       this._setBusy(true, null);
       try {
-        const source = await loadVideoWorkspaceSource(this._videoPath, { cancellable });
+        let cachedSource = null;
+        if (this._cachedWorkspaceSource?.path === this._videoPath) {
+          const stat = await queryFileMetadataAsync(this._videoPath, cancellable);
+          if (this._disposed || this._workspaceCancellable !== cancellable) return;
+          if (
+            stat.fileSize === this._cachedWorkspaceSource.fileSize &&
+            stat.modifiedTime === this._cachedWorkspaceSource.modifiedTime
+          ) {
+            cachedSource = this._cachedWorkspaceSource;
+          }
+        }
+        const source =
+          cachedSource ?? (await loadVideoWorkspaceSource(this._videoPath, { cancellable }));
         if (this._disposed || this._workspaceCancellable !== cancellable) return;
         const replaceExisting = Boolean(this._workspacePath);
         const displayName =
@@ -1656,7 +1742,8 @@ export const VideoEditorView = GObject.registerClass(
         const workspace = createVideoWorkspace({
           edit: this._edit,
           session: { timestampUs: this._timestampUs },
-          sourceBytes: source.bytes,
+          sourceAsset: cachedSource?.asset ?? null,
+          sourceBytes: cachedSource ? undefined : source.bytes,
           sourceMetadata: {
             displayName,
             durationUs: this._durationUs,
@@ -1665,6 +1752,14 @@ export const VideoEditorView = GObject.registerClass(
             width: this._sourceWidth,
           },
         });
+        this._cachedWorkspaceSource = {
+          asset: workspace.source.asset,
+          displayName: source.displayName,
+          fileSize: source.fileSize,
+          mimeType: source.mimeType,
+          modifiedTime: source.modifiedTime,
+          path: this._videoPath,
+        };
 
         this._setBusy(true, 'Saving video workspace…');
         const saved = await writeWorkspace(path, workspace, {

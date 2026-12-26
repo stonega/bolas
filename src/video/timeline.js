@@ -1,6 +1,7 @@
 import Gdk from 'gi://Gdk?version=4.0';
 import GObject from 'gi://GObject?version=2.0';
 import Gtk from 'gi://Gtk?version=4.0';
+import Cairo from 'cairo';
 
 import { normalizeVideoEdit, videoTimeLabel } from './edit.js';
 
@@ -9,6 +10,7 @@ const LANE_HEIGHT = 43;
 const TRACK_INSET = 20;
 const EDGE_HIT_WIDTH = 10;
 const KEYBOARD_RESIZE_STEP_US = 100_000;
+export const TIMELINE_PLAYHEAD_REDRAW_EPSILON_PX = 0.25;
 
 const LANES = Object.freeze([
   { id: 'video', label: 'Video' },
@@ -35,14 +37,92 @@ const COLORS = Object.freeze({
   videoBorder: '#c89b35',
 });
 
+const COLOR_CACHE = new Map();
+
+function parseHexColor(hex) {
+  let rgb = COLOR_CACHE.get(hex);
+  if (!rgb) {
+    const value = Number.parseInt(hex.slice(1), 16);
+    rgb = [((value >> 16) & 0xff) / 255, ((value >> 8) & 0xff) / 255, (value & 0xff) / 255];
+    COLOR_CACHE.set(hex, rgb);
+  }
+  return rgb;
+}
+
+for (const hex of Object.values(COLORS)) parseHexColor(hex);
+
 function color(cr, hex, alpha = 1) {
-  const value = Number.parseInt(hex.slice(1), 16);
-  cr.setSourceRGBA(
-    ((value >> 16) & 0xff) / 255,
-    ((value >> 8) & 0xff) / 255,
-    (value & 0xff) / 255,
-    alpha,
-  );
+  const [red, green, blue] = parseHexColor(hex);
+  cr.setSourceRGBA(red, green, blue, alpha);
+}
+
+export class TimelineLayerCache {
+  constructor() {
+    this._surface = null;
+    this._surfaceKey = '';
+    this._version = 0;
+    this._lastDrawnPlayheadX = Number.NaN;
+    this._buildCount = 0;
+  }
+
+  get buildCount() {
+    return this._buildCount;
+  }
+
+  invalidate() {
+    this._version++;
+    this._lastDrawnPlayheadX = Number.NaN;
+  }
+
+  shouldRedrawForPlayhead(playheadX) {
+    if (!Number.isFinite(this._lastDrawnPlayheadX)) return true;
+    return Math.abs(playheadX - this._lastDrawnPlayheadX) >= TIMELINE_PLAYHEAD_REDRAW_EPSILON_PX;
+  }
+
+  recordPlayheadX(playheadX) {
+    this._lastDrawnPlayheadX = playheadX;
+  }
+
+  _ensureSurface(width, height, scaleFactor, drawStatic) {
+    const safeWidth = Math.max(1, Math.ceil(width));
+    const safeHeight = Math.max(1, Math.ceil(height));
+    const safeScale = Math.max(1, Number(scaleFactor) || 1);
+    const key = `${this._version}:${safeWidth}:${safeHeight}:${safeScale}`;
+    if (this._surface && this._surfaceKey === key) return this._surface;
+
+    this.dispose();
+    const surface = new Cairo.ImageSurface(
+      Cairo.Format.ARGB32,
+      Math.max(1, Math.ceil(safeWidth * safeScale)),
+      Math.max(1, Math.ceil(safeHeight * safeScale)),
+    );
+    surface.setDeviceScale(safeScale, safeScale);
+    const surfaceCr = new Cairo.Context(surface);
+    try {
+      drawStatic(surfaceCr, width, height);
+    } finally {
+      surfaceCr.$dispose();
+    }
+    surface.flush();
+    this._surface = surface;
+    this._surfaceKey = key;
+    this._buildCount++;
+    return surface;
+  }
+
+  paint(cr, width, height, scaleFactor, drawStatic) {
+    const surface = this._ensureSurface(width, height, scaleFactor, drawStatic);
+    cr.setSourceSurface(surface, 0, 0);
+    cr.paint();
+  }
+
+  dispose() {
+    if (this._surface) {
+      this._surface.finish();
+      this._surface = null;
+    }
+    this._surfaceKey = '';
+  }
 }
 
 function roundedRectangle(cr, x, y, width, height, radius = 7) {
@@ -117,9 +197,15 @@ export const VideoTimeline = GObject.registerClass(
       this._dragStartUs = 0;
       this._dragBlock = null;
       this._dragEdge = '';
+      this._lastCursorName = 'default';
+      this._layerCache = new TimelineLayerCache();
       this.set_draw_func((_area, cr, width, height) => this._draw(cr, width, height));
       this._updateAccessibleDescription();
-      this.connect('notify::has-focus', () => this.queue_draw());
+      this.connect('notify::has-focus', () => {
+        this._layerCache.invalidate();
+        this.queue_draw();
+      });
+      this.connect('unrealize', () => this._layerCache.dispose());
 
       const click = new Gtk.GestureClick({ button: Gdk.BUTTON_PRIMARY });
       click.connect('pressed', (_gesture, presses, x, y) => this._pressed(presses, x, y));
@@ -138,7 +224,7 @@ export const VideoTimeline = GObject.registerClass(
 
       const motion = new Gtk.EventControllerMotion();
       motion.connect('motion', (_controller, x, y) => this._updateCursor(x, y));
-      motion.connect('leave', () => this.set_cursor_from_name('default'));
+      motion.connect('leave', () => this._setCursor('default'));
       this.add_controller(motion);
 
       const key = new Gtk.EventControllerKey();
@@ -148,10 +234,11 @@ export const VideoTimeline = GObject.registerClass(
       this.add_controller(key);
     }
 
-    setTimeline(durationUs, edit, timestampUs) {
+    setTimeline(durationUs, edit, timestampUs, options = null) {
       this._durationUs = Math.max(0, Number(durationUs) || 0);
-      this._edit = normalizeVideoEdit(edit, this._durationUs);
+      this._edit = options?.normalized ? edit : normalizeVideoEdit(edit, this._durationUs);
       this._timestampUs = Math.min(this._durationUs, Math.max(0, Number(timestampUs) || 0));
+      this._layerCache.invalidate();
       this._updateAccessibleDescription();
       this.queue_draw();
     }
@@ -160,14 +247,31 @@ export const VideoTimeline = GObject.registerClass(
       const timestamp = Math.min(this._durationUs, Math.max(0, Number(timestampUs) || 0));
       if (timestamp === this._timestampUs) return;
       this._timestampUs = timestamp;
+      const width = this.get_width();
+      if (
+        this._durationUs > 0 &&
+        width > 0 &&
+        !this._layerCache.shouldRedrawForPlayhead(this._timeToX(timestamp, width))
+      )
+        return;
       this.queue_draw();
     }
 
     setSelected(kind = '', id = '') {
-      this._selectedKind = String(kind);
-      this._selectedId = String(id);
+      const nextKind = String(kind);
+      const nextId = String(id);
+      if (nextKind === this._selectedKind && nextId === this._selectedId) return;
+      this._selectedKind = nextKind;
+      this._selectedId = nextId;
+      this._layerCache.invalidate();
       this._updateAccessibleDescription();
       this.queue_draw();
+    }
+
+    _setCursor(name) {
+      if (name === this._lastCursorName) return;
+      this._lastCursorName = name;
+      this.set_cursor_from_name(name);
     }
 
     _trackWidth(width) {
@@ -246,29 +350,42 @@ export const VideoTimeline = GObject.registerClass(
       return this._orderedBlocks().find((block) => this._isSelected(block)) ?? null;
     }
 
-    _blockAt(lane, timestampUs) {
-      return (
-        this._blocksForLane(lane)
-          .sort((left, right) => Number(this._isSelected(right)) - Number(this._isSelected(left)))
-          .find((block) => timestampUs >= block.startUs && timestampUs <= block.endUs) ?? null
-      );
+    _blockAtFromBlocks(blocks, timestampUs) {
+      let fallback = null;
+      for (const block of blocks) {
+        if (timestampUs < block.startUs || timestampUs > block.endUs) continue;
+        if (this._isSelected(block)) return block;
+        if (!fallback) fallback = block;
+      }
+      return fallback;
     }
 
-    _edgeAt(lane, x, width) {
-      const candidates = [];
-      for (const block of this._blocksForLane(lane)) {
+    _blockAt(lane, timestampUs) {
+      return this._blockAtFromBlocks(this._blocksForLane(lane), timestampUs);
+    }
+
+    _edgeAtFromBlocks(blocks, x, width) {
+      let best = null;
+      for (const block of blocks) {
+        const blockSelected = this._isSelected(block);
         for (const edge of ['start', 'end']) {
           const edgeX = this._timeToX(block[`${edge}Us`], width);
           const distance = Math.abs(x - edgeX);
-          if (distance <= EDGE_HIT_WIDTH) candidates.push({ block, distance, edge });
+          if (distance > EDGE_HIT_WIDTH) continue;
+          if (
+            !best ||
+            distance < best.distance ||
+            (distance === best.distance && blockSelected && !this._isSelected(best.block))
+          ) {
+            best = { block, distance, edge };
+          }
         }
       }
-      candidates.sort(
-        (left, right) =>
-          left.distance - right.distance ||
-          Number(this._isSelected(right.block)) - Number(this._isSelected(left.block)),
-      );
-      return candidates[0] ?? null;
+      return best;
+    }
+
+    _edgeAt(lane, x, width) {
+      return this._edgeAtFromBlocks(this._blocksForLane(lane), x, width);
     }
 
     _selectBlock(block) {
@@ -341,16 +458,37 @@ export const VideoTimeline = GObject.registerClass(
 
     _updateCursor(x, y) {
       if (!this._durationUs) {
-        this.set_cursor_from_name('default');
+        this._setCursor('default');
         return;
       }
-      const lane = this._laneAt(y);
-      const edge = this._edgeAt(lane, x, this.get_width());
-      const block = edge ?? this._blockAt(lane, this._xToTime(x, this.get_width()));
-      this.set_cursor_from_name(edge ? 'ew-resize' : block ? 'pointer' : 'default');
+      const width = this.get_width();
+      const blocks = this._blocksForLane(this._laneAt(y));
+      const edge = this._edgeAtFromBlocks(blocks, x, width);
+      const block = edge ?? this._blockAtFromBlocks(blocks, this._xToTime(x, width));
+      this._setCursor(edge ? 'ew-resize' : block ? 'pointer' : 'default');
     }
 
     _draw(cr, width, height) {
+      this._layerCache.paint(cr, width, height, this.get_scale_factor(), (staticCr, w, h) =>
+        this._drawStaticLayer(staticCr, w, h),
+      );
+      if (!this._durationUs) return;
+
+      const playheadX = this._timeToX(this._timestampUs, width);
+      this._layerCache.recordPlayheadX(playheadX);
+      color(cr, COLORS.playhead);
+      cr.setLineWidth(1.5);
+      cr.moveTo(playheadX, 19);
+      cr.lineTo(playheadX, height);
+      cr.stroke();
+      cr.moveTo(playheadX - 7, 18);
+      cr.lineTo(playheadX + 7, 18);
+      cr.lineTo(playheadX, 27);
+      cr.closePath();
+      cr.fill();
+    }
+
+    _drawStaticLayer(cr, width, height) {
       color(cr, COLORS.background);
       cr.paint();
       if (!this._durationUs) {
@@ -411,18 +549,6 @@ export const VideoTimeline = GObject.registerClass(
         this._drawHint(cr, 'mask', 'Masks — double-click to blur a region (M)');
       if (!this._edit.zoomSegments.length)
         this._drawHint(cr, 'zoom', 'Zoom — double-click to add focus (Z)');
-
-      const playheadX = this._timeToX(this._timestampUs, width);
-      color(cr, COLORS.playhead);
-      cr.setLineWidth(1.5);
-      cr.moveTo(playheadX, 19);
-      cr.lineTo(playheadX, height);
-      cr.stroke();
-      cr.moveTo(playheadX - 7, 18);
-      cr.lineTo(playheadX + 7, 18);
-      cr.lineTo(playheadX, 27);
-      cr.closePath();
-      cr.fill();
 
       if (this.has_focus) {
         color(cr, COLORS.playhead, 0.72);
