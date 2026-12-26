@@ -119,12 +119,19 @@ function pixbufFormatForPath(path) {
   }
 }
 
-function buildLoadedImage(path, animation, rawPixbuf) {
+function buildLoadedImage(path, animation, rawPixbuf, sourcePngBytes = null) {
   const format = pixbufFormatForPath(path);
   const metadata = queryFileMetadata(path, format);
+  const orientation = rawPixbuf.get_option?.('orientation');
+  const hasEmbeddedOrientation = Boolean(orientation && orientation !== '1');
   const pixbuf = rawPixbuf.apply_embedded_orientation?.() ?? rawPixbuf;
   const isAnimated = !animation.is_static_image();
   const isVector = Boolean(format?.is_scalable?.()) || metadata.mimeType === 'image/svg+xml';
+  const formatName = format?.get_name?.() ?? null;
+  const reusablePngBytes =
+    sourcePngBytes && !isAnimated && !isVector && !hasEmbeddedOrientation && formatName === 'png'
+      ? sourcePngBytes
+      : null;
 
   return {
     path,
@@ -137,12 +144,13 @@ function buildLoadedImage(path, animation, rawPixbuf) {
     sourceHeight: rawPixbuf.get_height(),
     mimeType: metadata.mimeType,
     contentType: metadata.contentType,
-    formatName: format?.get_name?.() ?? null,
+    formatName,
     displayName: metadata.displayName,
     fileSize: metadata.fileSize,
     isAnimated,
     isVector,
     isStatic: !isAnimated,
+    sourcePngBytes: reusablePngBytes,
   };
 }
 
@@ -190,6 +198,7 @@ export function loadImageSourceBytes(value, metadata = {}) {
       isAnimated: false,
       isVector: false,
       isStatic: true,
+      sourcePngBytes: bytes,
     };
   } finally {
     stream.close(null);
@@ -203,6 +212,36 @@ export function encodePixbufPng(pixbuf) {
   if (!success || !bytes?.length)
     throw new Error('The workspace source image could not be encoded.');
   return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+}
+
+/** Asynchronously encode an editor source pixbuf to PNG without blocking the GTK main loop. */
+export async function encodePixbufPngAsync(pixbuf, cancellable = null) {
+  if (!pixbuf) throw new Error('A source pixbuf is required.');
+
+  const stream = Gio.MemoryOutputStream.new_resizable();
+  try {
+    await new Promise((resolve, reject) => {
+      pixbuf.save_to_streamv_async(stream, 'png', [], [], cancellable, (_source, result) => {
+        try {
+          resolve(GdkPixbuf.Pixbuf.save_to_stream_finish(result));
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+    stream.close(null);
+    const bytes = stream.steal_as_bytes();
+    if (!bytes?.get_size()) throw new Error('The workspace source image could not be encoded.');
+    return bytes;
+  } finally {
+    if (!stream.is_closed()) {
+      try {
+        stream.close(null);
+      } catch (_error) {
+        // Ignore close errors after failure or cancellation.
+      }
+    }
+  }
 }
 
 function notifyImageLoad(onComplete, source, error) {
@@ -223,19 +262,10 @@ function notifyImageLoad(onComplete, source, error) {
 export function loadImageSourceAsync(path, cancellable = null, onComplete = null) {
   const localPath = requireLocalPath(path);
   const file = Gio.File.new_for_path(localPath);
+  const loadPngBytes = localPath.toLowerCase().endsWith('.png');
 
   return new Promise((resolve, reject) => {
-    file.read_async(GLib.PRIORITY_DEFAULT, cancellable, (source, result) => {
-      let stream;
-
-      try {
-        stream = source.read_finish(result);
-      } catch (error) {
-        notifyImageLoad(onComplete, null, error);
-        reject(error);
-        return;
-      }
-
+    const decodeFromStream = (stream, pngBytes = null) => {
       GdkPixbuf.PixbufAnimation.new_from_stream_async(
         stream,
         cancellable,
@@ -247,7 +277,7 @@ export function loadImageSourceAsync(path, cancellable = null, onComplete = null
             if (!rawPixbuf)
               throw new Error(`The image decoder did not provide a frame for ${localPath}.`);
 
-            const loadedSource = buildLoadedImage(localPath, animation, rawPixbuf);
+            const loadedSource = buildLoadedImage(localPath, animation, rawPixbuf, pngBytes);
             notifyImageLoad(onComplete, loadedSource, null);
             resolve(loadedSource);
           } catch (error) {
@@ -262,6 +292,38 @@ export function loadImageSourceAsync(path, cancellable = null, onComplete = null
           }
         },
       );
+    };
+
+    if (loadPngBytes) {
+      file.load_bytes_async(cancellable, (source, result) => {
+        let bytes;
+
+        try {
+          [bytes] = source.load_bytes_finish(result);
+        } catch (error) {
+          notifyImageLoad(onComplete, null, error);
+          reject(error);
+          return;
+        }
+
+        const stream = Gio.MemoryInputStream.new_from_bytes(bytes);
+        decodeFromStream(stream, bytes.get_size() <= 128 * 1024 * 1024 ? bytes : null);
+      });
+      return;
+    }
+
+    file.read_async(GLib.PRIORITY_DEFAULT, cancellable, (source, result) => {
+      let stream;
+
+      try {
+        stream = source.read_finish(result);
+      } catch (error) {
+        notifyImageLoad(onComplete, null, error);
+        reject(error);
+        return;
+      }
+
+      decodeFromStream(stream, null);
     });
   });
 }
@@ -1090,28 +1152,25 @@ function paintRoughEllipse(cr, annotation, minimumDimension, rect) {
 }
 
 function drawPencil(cr, annotation, width, height, minimumDimension) {
-  const points = Array.isArray(annotation?.points)
-    ? annotation.points.map((point) => normalizedPoint(point, width, height))
-    : [];
+  const points = Array.isArray(annotation?.points) ? annotation.points : [];
 
   if (points.length === 0) return;
 
   configureStroke(cr, annotation, minimumDimension);
 
+  const firstX = normalizedX(points[0]?.x, width);
+  const firstY = normalizedY(points[0]?.y, height);
+
   if (points.length === 1) {
-    cr.arc(
-      points[0].x,
-      points[0].y,
-      annotationStrokeWidth(annotation, minimumDimension) / 2,
-      0,
-      Math.PI * 2,
-    );
+    cr.arc(firstX, firstY, annotationStrokeWidth(annotation, minimumDimension) / 2, 0, Math.PI * 2);
     cr.fill();
     return;
   }
 
-  cr.moveTo(points[0].x, points[0].y);
-  for (const point of points.slice(1)) cr.lineTo(point.x, point.y);
+  cr.moveTo(firstX, firstY);
+  for (let index = 1; index < points.length; index++) {
+    cr.lineTo(normalizedX(points[index]?.x, width), normalizedY(points[index]?.y, height));
+  }
   cr.stroke();
 }
 
@@ -1438,20 +1497,19 @@ function applySurfaceTransforms(sourceSurface, transforms = []) {
 }
 
 /**
- * Render the editable image layer into a share canvas, apply canvas-level
- * transforms, and finally paint canvas annotations. The two documents stay
- * independent so selecting the imported image never flattens earlier work.
+ * Render the share backdrop (background, shadow, clipped image surface, and
+ * canvas transforms) into a Cairo surface without painting canvas annotations.
+ * The caller owns both imageSurface and the returned surface.
  */
-export function renderCompositionToSurface(
-  sourcePixbuf,
-  imageDocument,
-  canvasDocument,
+export function renderCompositionBackdropToSurface(
+  imageSurface,
+  canvasTransforms = [],
   options = {},
 ) {
-  if (!sourcePixbuf) throw new Error('A source pixbuf is required.');
+  if (!imageSurface) throw new Error('An image surface is required.');
+
   const normalized = normalizeShareOptions(options);
   const canvas = shareCanvasSize(normalized.ratioId);
-  const imageSurface = renderDocumentToSurface(sourcePixbuf, imageDocument);
   const baseSurface = new Cairo.ImageSurface(Cairo.Format.ARGB32, canvas.width, canvas.height);
 
   try {
@@ -1469,18 +1527,78 @@ export function renderCompositionToSurface(
   } catch (error) {
     baseSurface.finish();
     throw error;
+  }
+
+  const transformed = applySurfaceTransforms(baseSurface, canvasTransforms);
+  if (transformed !== baseSurface) baseSurface.finish();
+  return transformed;
+}
+
+/**
+ * Copy a pre-rendered composition backdrop and paint canvas-layer annotations
+ * on top. Allows interactive canvas edits to skip re-rendering the image layer,
+ * background, shadow, and canvas transforms.
+ */
+export function renderCanvasAnnotationsToSurface(backdropSurface, canvasDocument) {
+  if (!backdropSurface) throw new Error('A backdrop surface is required.');
+
+  const annotations = documentAnnotations(canvasDocument);
+  if (!Array.isArray(annotations)) throw new Error('Canvas annotations must be an array.');
+
+  const { width, height } = surfaceDimensions(backdropSurface);
+  const output = new Cairo.ImageSurface(Cairo.Format.ARGB32, width, height);
+
+  try {
+    const cr = new Cairo.Context(output);
+    try {
+      cr.setOperator(Cairo.Operator.SOURCE);
+      cr.setSourceSurface(backdropSurface, 0, 0);
+      cr.paint();
+      cr.setOperator(Cairo.Operator.OVER);
+      cr.setAntialias(Cairo.Antialias.BEST);
+      for (const annotation of annotations) drawAnnotation(cr, annotation, width, height);
+    } finally {
+      cr.$dispose();
+    }
+    output.flush();
+    return output;
+  } catch (error) {
+    output.finish();
+    throw error;
+  }
+}
+
+/**
+ * Render the editable image layer into a share canvas, apply canvas-level
+ * transforms, and finally paint canvas annotations. The two documents stay
+ * independent so selecting the imported image never flattens earlier work.
+ */
+export function renderCompositionToSurface(
+  sourcePixbuf,
+  imageDocument,
+  canvasDocument,
+  options = {},
+) {
+  if (!sourcePixbuf) throw new Error('A source pixbuf is required.');
+  const imageSurface = renderDocumentToSurface(sourcePixbuf, imageDocument);
+  let backdrop;
+
+  try {
+    backdrop = renderCompositionBackdropToSurface(
+      imageSurface,
+      documentTransforms(canvasDocument),
+      options,
+    );
   } finally {
     imageSurface.finish();
   }
 
-  const transformed = applySurfaceTransforms(baseSurface, documentTransforms(canvasDocument));
-  if (transformed !== baseSurface) baseSurface.finish();
   const annotations = documentAnnotations(canvasDocument);
 
   try {
     if (!Array.isArray(annotations)) throw new Error('Canvas annotations must be an array.');
-    const { width, height } = surfaceDimensions(transformed);
-    const cr = new Cairo.Context(transformed);
+    const { width, height } = surfaceDimensions(backdrop);
+    const cr = new Cairo.Context(backdrop);
     try {
       cr.setOperator(Cairo.Operator.OVER);
       cr.setAntialias(Cairo.Antialias.BEST);
@@ -1488,10 +1606,10 @@ export function renderCompositionToSurface(
     } finally {
       cr.$dispose();
     }
-    transformed.flush();
-    return transformed;
+    backdrop.flush();
+    return backdrop;
   } catch (error) {
-    transformed.finish();
+    backdrop.finish();
     throw error;
   }
 }

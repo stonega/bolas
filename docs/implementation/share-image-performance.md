@@ -2,9 +2,37 @@
 
 The image workspace keeps full-resolution rendering separate from its live
 preview. Export and app handoff render from the original oriented pixbuf
-plus the live image and canvas documents. The interactive preview scales only
-sources whose longest edge exceeds 1600 pixels and caches the composed Cairo
-surface until an edit, allocation, or share setting changes.
+plus the live image and canvas documents asynchronously in the image export
+worker so Share and Export never block the GTK main loop. The interactive
+preview scales only sources whose longest edge exceeds 1600 pixels and caches
+a 3-tier Cairo surface pipeline:
+
+1. **Image layer surface** (`renderDocumentToSurface`): rebuilt only when the
+   preview pixbuf or image-layer document changes.
+2. **Composition backdrop surface** (`renderCompositionBackdropToSurface`):
+   rebuilt only when the image layer, share settings, or canvas transforms
+   change. `paintShareBackground` maintains a bounded LRU cache (8 entries) of
+   pre-scaled canvas background surfaces (both bundled PNG assets and
+   procedural gradients), and `paintShadow` uses an `EVEN_ODD` clip inset inside
+   the opaque media bounds to avoid rasterizing hidden interior shadow pixels.
+3. **Final composed surface** (`renderCanvasAnnotationsToSurface`): blits the
+   cached backdrop 1:1 and paints only canvas annotations, allowing smooth
+   60+ FPS drawing and dragging.
+
+`pixbufHasTransparency` scans contiguous and padded 4-channel RGBA buffers via
+an unrolled `Uint32Array` fast path on little-endian hosts (respecting
+rowstride padding and caching results per pixbuf in a `WeakMap`).
+
+Continuous share sliders debounce `Gio.Settings` preference writes (200 ms,
+flushed on widget destroy) and only reset viewport fit when `ratioId` changes.
+During active drawing/dragging transactions, `ImageDocument` skips per-pointer-move
+deep-clone/fingerprint diffing, appends pencil points in O(1) via
+`appendPencilPoint`, and defers non-canvas sidebar resync until drag end.
+
+Workspace Save reuses original oriented PNG bytes when available (zero
+re-encode cost for static unoriented PNGs and reopened `.bolas` workspaces) or
+encodes asynchronously via `encodePixbufPngAsync` so Save never freezes the GTK
+main loop.
 
 Presentation canvases are contain-fitted without a reserved stage inset, so
 one canvas dimension always reaches the corresponding preview edge. An inset

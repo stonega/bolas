@@ -378,6 +378,7 @@ export const ImageViewerWindow = GObject.registerClass(
       this._preferences = options.preferences ?? getUserPreferences();
       const remembered = this._preferences.getEditorPreferences();
       this._source = null;
+      this._sourcePngBytes = null;
       this._previewPixbuf = null;
       this._imageDocument = null;
       this._canvasDocument = null;
@@ -388,6 +389,11 @@ export const ImageViewerWindow = GObject.registerClass(
       this._shareSettings = null;
       this._sourceHasTransparency = false;
       this._savedCompositionFingerprint = null;
+      this._imageLayerSurface = null;
+      this._imageLayerDirty = true;
+      this._backdropSurface = null;
+      this._backdropDirty = true;
+      this._backdropTransformKey = '';
       this._renderSurface = null;
       this._surfaceDirty = true;
       this._renderError = null;
@@ -531,7 +537,8 @@ export const ImageViewerWindow = GObject.registerClass(
       if (next) this._ensureCanvasDocument();
       this._activeLayer = next ? 'canvas' : 'image';
       this._syncActiveDocument();
-      this._surfaceDirty = true;
+      if (!next) this._disposeCompositionCaches();
+      this._invalidateBackdrop();
       this._fitImage();
 
       if (this._mode === 'view') {
@@ -855,9 +862,15 @@ export const ImageViewerWindow = GObject.registerClass(
             this._setBackgroundEnabled(enabled, { preservePanel: true, reveal: false });
           },
           onChange: (name) => {
-            if (name === 'ratioId') this._syncCanvasForSettings();
-            this._surfaceDirty = true;
-            this._fitImage();
+            if (name === 'ratioId') {
+              this._syncCanvasForSettings();
+              this._invalidateBackdrop();
+              this._fitImage();
+              return;
+            }
+            this._invalidateBackdrop();
+            this._positionInlineTextEditor();
+            this._drawingArea.queue_draw();
           },
           outputKind: 'PNG',
           preferences: this._preferences,
@@ -1297,6 +1310,7 @@ export const ImageViewerWindow = GObject.registerClass(
 
     _finishLoad(source) {
       this._source = source;
+      this._sourcePngBytes = source.sourcePngBytes ?? null;
       this._workspaceSourceMetadata = {
         displayName: source.displayName || this._image.title,
         originalMimeType: source.mimeType || this._image.mimeType || 'image/png',
@@ -1318,7 +1332,7 @@ export const ImageViewerWindow = GObject.registerClass(
       this._markCompositionSaved();
       this._startAnimation();
       this._setStatus('', false);
-      this._surfaceDirty = true;
+      this._invalidateImageLayer();
       this._drawingArea.queue_draw();
       this._syncActionSensitivity();
     }
@@ -1346,6 +1360,7 @@ export const ImageViewerWindow = GObject.registerClass(
         sourceKind: 'workspace',
       };
       this._source = source;
+      this._sourcePngBytes = sourceBytes;
       this._sourceHasTransparency = pixbufHasTransparency(source.pixbuf);
       this._shareSettings = sharePreferencesForSource(
         workspace.composition.settings,
@@ -1385,7 +1400,7 @@ export const ImageViewerWindow = GObject.registerClass(
       this._updatePreviewPixbuf();
       this._markCompositionSaved();
       this._setStatus('', false);
-      this._surfaceDirty = true;
+      this._invalidateImageLayer();
       this._renderError = null;
       this._hostWindow().set_title(this._image.title);
       this._syncZoomLabel();
@@ -1504,6 +1519,27 @@ export const ImageViewerWindow = GObject.registerClass(
       else if (this._mode === 'crop') this._drawCropOverlay(cr, geometry);
     }
 
+    _invalidateImageLayer() {
+      this._imageLayerDirty = true;
+      this._backdropDirty = true;
+      this._surfaceDirty = true;
+    }
+
+    _invalidateBackdrop() {
+      this._backdropDirty = true;
+      this._surfaceDirty = true;
+    }
+
+    _invalidateRenderSurface() {
+      this._surfaceDirty = true;
+    }
+
+    _invalidateActiveLayer() {
+      if (this._backgroundEnabled && this._activeLayer === 'canvas')
+        this._invalidateRenderSurface();
+      else this._invalidateImageLayer();
+    }
+
     _getRenderSurface() {
       if (!this._surfaceDirty) return this._renderSurface;
 
@@ -1527,14 +1563,39 @@ export const ImageViewerWindow = GObject.registerClass(
             this._canvasDocument,
             this._activeLayer === 'canvas',
           );
-          this._renderSurface = ImageRenderer.renderCompositionToSurface(
-            this._previewPixbuf ?? this._source.pixbuf,
-            imageDocument,
+          if (this._imageLayerDirty || !this._imageLayerSurface) {
+            this._disposeImageLayerSurface();
+            this._imageLayerSurface = ImageRenderer.renderDocumentToSurface(
+              this._previewPixbuf ?? this._source.pixbuf,
+              imageDocument,
+            );
+            this._imageLayerDirty = false;
+            this._backdropDirty = true;
+          }
+
+          const canvasTransforms = canvasDocument?.transforms ?? [];
+          const transformKey = canvasTransforms.length > 0 ? JSON.stringify(canvasTransforms) : '';
+          if (
+            this._backdropDirty ||
+            !this._backdropSurface ||
+            this._backdropTransformKey !== transformKey
+          ) {
+            this._disposeBackdropSurface();
+            this._backdropSurface = ImageRenderer.renderCompositionBackdropToSurface(
+              this._imageLayerSurface,
+              canvasTransforms,
+              {
+                ...this._shareSettings,
+                sourceHasTransparency: this._sourceHasTransparency,
+              },
+            );
+            this._backdropTransformKey = transformKey;
+            this._backdropDirty = false;
+          }
+
+          this._renderSurface = ImageRenderer.renderCanvasAnnotationsToSurface(
+            this._backdropSurface,
             canvasDocument,
-            {
-              ...this._shareSettings,
-              sourceHasTransparency: this._sourceHasTransparency,
-            },
           );
         } else {
           this._renderSurface = ImageRenderer.renderDocumentToSurface(
@@ -1550,6 +1611,36 @@ export const ImageViewerWindow = GObject.registerClass(
       }
 
       return this._renderSurface;
+    }
+
+    _disposeImageLayerSurface() {
+      if (!this._imageLayerSurface) return;
+
+      try {
+        this._imageLayerSurface.finish();
+      } catch (_error) {
+        // The Cairo surface may already have been finalized by GJS.
+      }
+      this._imageLayerSurface = null;
+    }
+
+    _disposeBackdropSurface() {
+      if (!this._backdropSurface) return;
+
+      try {
+        this._backdropSurface.finish();
+      } catch (_error) {
+        // The Cairo surface may already have been finalized by GJS.
+      }
+      this._backdropSurface = null;
+      this._backdropTransformKey = '';
+    }
+
+    _disposeCompositionCaches() {
+      this._disposeBackdropSurface();
+      this._disposeImageLayerSurface();
+      this._imageLayerDirty = true;
+      this._backdropDirty = true;
     }
 
     _disposeSurface() {
@@ -1590,10 +1681,12 @@ export const ImageViewerWindow = GObject.registerClass(
       this._loadCancellable?.cancel();
       this._stopAnimation();
       this._disposeSurface();
+      this._disposeCompositionCaches();
       this._checkerboardPattern = null;
       this._checkerboardSurface?.finish();
       this._checkerboardSurface = null;
       this._previewPixbuf = null;
+      this._sourcePngBytes = null;
       this._source = null;
       this._imageDocument = null;
       this._canvasDocument = null;
@@ -1639,6 +1732,7 @@ export const ImageViewerWindow = GObject.registerClass(
 
         if (frame) {
           this._source.pixbuf = frame.apply_embedded_orientation?.() ?? frame;
+          this._sourcePngBytes = null;
           this._updatePreviewPixbuf();
         }
         this._scheduleAnimationFrame();
@@ -1664,8 +1758,9 @@ export const ImageViewerWindow = GObject.registerClass(
           if (this._animationIter.advance(currentTimeValue())) {
             const frame = this._animationIter.get_pixbuf();
             this._source.pixbuf = frame.apply_embedded_orientation?.() ?? frame;
+            this._sourcePngBytes = null;
             this._updatePreviewPixbuf();
-            this._surfaceDirty = true;
+            this._invalidateImageLayer();
             this._drawingArea.queue_draw();
           }
           this._scheduleAnimationFrame();
@@ -2265,10 +2360,7 @@ export const ImageViewerWindow = GObject.registerClass(
         this._document.updateAnnotation(state.id, { bend: current });
       } else if (state.type === 'draw') {
         if (state.tool === 'pencil') {
-          const annotation = this._document.annotations.find((item) => item.id === state.id);
-          this._document.updateAnnotation(state.id, {
-            points: [...(annotation?.points ?? []), current],
-          });
+          this._document.appendPencilPoint(state.id, current);
         } else {
           this._document.updateAnnotation(
             state.id,
@@ -2278,7 +2370,7 @@ export const ImageViewerWindow = GObject.registerClass(
       }
 
       state.last = current;
-      this._afterDocumentChange();
+      this._afterInteractiveDocumentChange();
     }
 
     _dragEnd(dx, dy, owner = null) {
@@ -2382,7 +2474,7 @@ export const ImageViewerWindow = GObject.registerClass(
       };
       this._inlineTextState = state;
       this._canvasOverlay.add_overlay(entry);
-      this._surfaceDirty = true;
+      this._invalidateActiveLayer();
 
       entry.connect('changed', () => {
         if (this._inlineTextState !== state) return;
@@ -2809,8 +2901,15 @@ export const ImageViewerWindow = GObject.registerClass(
       this._currentHeader = header;
     }
 
+    _afterInteractiveDocumentChange() {
+      this._invalidateActiveLayer();
+      this._renderError = null;
+      this._positionInlineTextEditor();
+      this._drawingArea.queue_draw();
+    }
+
     _afterDocumentChange() {
-      this._surfaceDirty = true;
+      this._invalidateActiveLayer();
       this._renderError = null;
       this._setStatus('', false);
       this._syncUndoRedo();
@@ -3167,7 +3266,7 @@ export const ImageViewerWindow = GObject.registerClass(
       };
     }
 
-    _createWorkspaceSnapshot() {
+    _createWorkspaceSnapshot(sourceBytes) {
       if (!this._imageDocument || !this._source) throw new Error('No image workspace is open.');
       this._finishInlineTextEdit({ restoreFocus: false });
       for (const document of [this._imageDocument, this._canvasDocument]) {
@@ -3184,7 +3283,7 @@ export const ImageViewerWindow = GObject.registerClass(
         },
         imageDocument: this._imageDocument,
         session: this._workspaceSession(),
-        sourceBytes: ImageRenderer.encodePixbufPng(this._source.pixbuf),
+        sourceBytes: sourceBytes ?? ImageRenderer.encodePixbufPng(this._source.pixbuf),
         sourceMetadata: {
           displayName: this._workspaceSourceMetadata?.displayName ?? this._image.title,
           originalMimeType:
@@ -3193,6 +3292,16 @@ export const ImageViewerWindow = GObject.registerClass(
           height: this._source.height,
         },
       });
+    }
+
+    async _resolveWorkspaceSourceBytes() {
+      if (this._sourcePngBytes) return this._sourcePngBytes;
+      const encoded = await ImageRenderer.encodePixbufPngAsync(
+        this._source.pixbuf,
+        this._loadCancellable,
+      );
+      this._sourcePngBytes = encoded;
+      return encoded;
     }
 
     async _saveWorkspace() {
@@ -3208,7 +3317,8 @@ export const ImageViewerWindow = GObject.registerClass(
             ? this._image.title
             : (this._workspaceSourceMetadata?.displayName ?? this._image.title ?? 'Untitled');
         const path = managedWorkspaceSavePath(this._workspacePath, projectName);
-        const workspace = this._createWorkspaceSnapshot();
+        const sourceBytes = await this._resolveWorkspaceSourceBytes();
+        const workspace = this._createWorkspaceSnapshot(sourceBytes);
         const previewSurface = this._getRenderSurface();
         this._setBusy(true, 'Saving workspace…');
         const saved = await writeImageWorkspace(path, workspace, {
@@ -3282,29 +3392,28 @@ export const ImageViewerWindow = GObject.registerClass(
       });
     }
 
-    _createManagedOutput() {
-      if (this._backgroundEnabled) {
-        const path = createManagedSharePath(this._image.path);
-        return ImageRenderer.exportCompositionPng(
-          this._source.pixbuf,
-          this._imageDocument,
-          this._canvasDocument,
-          {
-            ...this._shareSettings,
-            sourceHasTransparency: this._sourceHasTransparency,
-          },
-          path,
-          { sourcePath: this._image.path },
-        ).path;
-      }
-
-      const saved = ImageRenderer.saveDocumentForShare(
-        this._source.pixbuf,
-        this._imageDocument,
-        this._image.path,
-        { directory: this._editedImageDirectory ?? undefined },
-      );
-      return saved?.path ?? saved;
+    async _createManagedOutput() {
+      const outputPath = this._backgroundEnabled
+        ? createManagedSharePath(this._image.path)
+        : ImageRenderer.createEditedImagePath(this._image.path, {
+            directory: this._editedImageDirectory ?? undefined,
+          });
+      const result = await exportEditedImage({
+        cancellable: this._loadCancellable,
+        canvasDocument: this._backgroundEnabled ? this._canvasDocument : null,
+        format: 'png',
+        imageDocument: this._imageDocument,
+        share: this._backgroundEnabled
+          ? {
+              ...this._shareSettings,
+              sourceHasTransparency: this._sourceHasTransparency,
+            }
+          : null,
+        sourcePath: this._image.path,
+        sourcePixbuf: this._source.pixbuf,
+        targetPath: outputPath,
+      });
+      return result.path;
     }
 
     async _saveAndShare() {
@@ -3313,12 +3422,12 @@ export const ImageViewerWindow = GObject.registerClass(
 
       this._setBusy(true);
       try {
-        const outputPath = this._createManagedOutput();
+        const outputPath = await this._createManagedOutput();
 
         if (!outputPath) throw new Error('The edited image was not created.');
         await shareImage(this._hostWindow(), outputPath);
       } catch (error) {
-        if (!isCancellation(error)) {
+        if (!error?.cancelled && !isCancellation(error)) {
           logError(error, 'Failed to share edited image');
           this._showError('Could Not Share Image', error.message);
         }

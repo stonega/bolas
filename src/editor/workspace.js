@@ -155,7 +155,10 @@ export function createImageWorkspace({
   if (!(imageDocument instanceof ImageDocument))
     throw new TypeError('An image document is required to create a workspace.');
 
-  return normalizeImageWorkspace({
+  const image = imageDocument.toWorkspaceSnapshot();
+  const canvas = canvasDocument?.toWorkspaceSnapshot?.() ?? null;
+
+  return {
     schema: IMAGE_WORKSPACE_SCHEMA,
     version: IMAGE_WORKSPACE_VERSION,
     kind: 'image',
@@ -167,13 +170,10 @@ export function createImageWorkspace({
       width: positiveInteger(sourceMetadata.width, 'Workspace source width'),
       height: positiveInteger(sourceMetadata.height, 'Workspace source height'),
     },
-    documents: {
-      image: imageDocument.toWorkspaceSnapshot(),
-      canvas: canvasDocument?.toWorkspaceSnapshot?.() ?? null,
-    },
-    composition,
-    session,
-  });
+    documents: { image, canvas },
+    composition: normalizeComposition(composition, canvas),
+    session: normalizeSession(session),
+  };
 }
 
 export function workspaceSourceBytes(workspace) {

@@ -154,6 +154,61 @@ try {
     'worker must retain both document layers and composition settings',
   );
 
+  // Verify composed JPEG export and 3-channel padded-rowstride RGB raw pixel handoff.
+  const composedJpegPath = pathFor('composed.jpg');
+  const composedJpegResult = await exportEditedImage({
+    ...options,
+    canvasDocument: canvas,
+    share: { presetId: 'paper', shadow: true, sourceHasTransparency: false },
+    format: 'jpeg',
+    targetPath: composedJpegPath,
+  });
+  assert(composedJpegResult.mimeType === 'image/jpeg', 'composed JPEG MIME type is incorrect');
+  const composedJpeg = GdkPixbuf.Pixbuf.new_from_file(composedJpegPath);
+  assert(
+    composedJpeg.get_width() === 1200 &&
+      composedJpeg.get_height() === 1600 &&
+      !composedJpeg.get_has_alpha(),
+    'composed JPEG dimensions or opacity are incorrect',
+  );
+
+  const rgbWidth = 17;
+  const rgbHeight = 13;
+  const rgbStride = rgbWidth * 3 + 5;
+  const rgbBytes = new Uint8Array(rgbStride * rgbHeight);
+  for (let y = 0; y < rgbHeight; y++) {
+    for (let x = 0; x < rgbWidth; x++) {
+      const idx = y * rgbStride + x * 3;
+      rgbBytes[idx] = 0x20;
+      rgbBytes[idx + 1] = 0x80;
+      rgbBytes[idx + 2] = 0xe0;
+    }
+  }
+  const rgbPixbuf = GdkPixbuf.Pixbuf.new_from_bytes(
+    new GLib.Bytes(rgbBytes),
+    GdkPixbuf.Colorspace.RGB,
+    false,
+    8,
+    rgbWidth,
+    rgbHeight,
+    rgbStride,
+  );
+  const rgbDoc = new ImageDocument({ width: rgbWidth, height: rgbHeight });
+  const rgbPngPath = pathFor('rgb-padded.png');
+  await exportEditedImage({
+    sourcePixbuf: rgbPixbuf,
+    imageDocument: rgbDoc,
+    targetPath: rgbPngPath,
+    format: 'png',
+  });
+  const rgbExpectedSurface = renderDocumentToSurface(rgbPixbuf, rgbDoc);
+  rgbExpectedSurface.writeToPNG(expectedPath);
+  rgbExpectedSurface.finish();
+  assert(
+    checksum(rgbPngPath) === checksum(expectedPath),
+    'raw pixel handoff failed for 3-channel padded-rowstride RGB pixbuf',
+  );
+
   for (const targetPath of [sourcePath, pngPath]) {
     const before = checksum(targetPath);
     let refused = false;

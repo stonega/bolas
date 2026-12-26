@@ -129,6 +129,58 @@ try {
   assert(restored.width === 300 && restored.height === 400, 'serialized dimensions were lost');
   assert(restored.annotations.length === document.annotations.length, 'annotations were lost');
 
+  // Verify O(1) appendPencilPoint transaction commit, undo, redo, and rollback.
+  const pencilDoc = new ImageDocument({ height: 600, width: 800 });
+  pencilDoc.beginTransaction('Add pencil');
+  const pencil = pencilDoc.addAnnotation(
+    createAnnotation('pencil', { points: [{ x: 0.1, y: 0.1 }] }),
+  );
+  for (let i = 1; i <= 50; i++) {
+    assert(
+      Boolean(pencilDoc.appendPencilPoint(pencil.id, { x: 0.1 + i * 0.01, y: 0.2 })),
+      'appendPencilPoint failed inside transaction',
+    );
+  }
+  assert(pencilDoc.commitTransaction(), 'pencil stroke transaction did not commit');
+  assert(pencilDoc.annotations[0].points.length === 51, 'appended pencil points were lost');
+  assert(pencilDoc.undo(), 'pencil stroke transaction could not be undone');
+  assert(pencilDoc.annotations.length === 0, 'undo did not remove pencil stroke');
+  assert(pencilDoc.redo(), 'pencil stroke transaction could not be redone');
+  assert(pencilDoc.annotations[0].points.length === 51, 'redo did not restore pencil points');
+
+  // Cancelling a transaction after appendPencilPoint must not mutate the pre-transaction state.
+  pencilDoc.beginTransaction('Extend pencil');
+  pencilDoc.appendPencilPoint(pencil.id, { x: 0.9, y: 0.9 });
+  assert(pencilDoc.annotations[0].points.length === 52, 'in-tx point was not appended');
+  assert(pencilDoc.cancelTransaction(), 'pencil extension transaction could not be cancelled');
+  assert(
+    pencilDoc.annotations[0].points.length === 51,
+    'cancelled appendPencilPoint leaked into saved state',
+  );
+
+  // Outside a transaction, appendPencilPoint must record undo history and ignore non-pencils.
+  assert(
+    Boolean(pencilDoc.appendPencilPoint(pencil.id, { x: 0.85, y: 0.85 })),
+    'appendPencilPoint outside transaction failed',
+  );
+  assert(pencilDoc.annotations[0].points.length === 52, 'point outside tx was not added');
+  assert(pencilDoc.undo() && pencilDoc.annotations[0].points.length === 51, 'undo failed');
+  assert(!pencilDoc.appendPencilPoint('missing-id', { x: 0.5, y: 0.5 }), 'missing id accepted');
+
+  // Error inside an active transaction must roll back the failing mutation cleanly.
+  pencilDoc.beginTransaction('Mixed tx');
+  let cropThrew = false;
+  try {
+    pencilDoc.crop({ x: 0, y: 0, width: 0, height: 0 });
+  } catch {
+    cropThrew = true;
+  }
+  assert(
+    cropThrew && pencilDoc.width === 800 && pencilDoc.transforms.length === 0,
+    'rollback failed',
+  );
+  pencilDoc.cancelTransaction();
+
   print('image editor document core is valid');
   System.exit(0);
 } catch (error) {

@@ -73,9 +73,20 @@ function normalizedColor(value, fallback) {
 }
 
 function deepClone(value) {
-  if (value === undefined) return undefined;
+  if (value === null || typeof value !== 'object') return value;
 
-  return JSON.parse(JSON.stringify(value));
+  if (Array.isArray(value)) {
+    const length = value.length;
+    const copy = new Array(length);
+    for (let index = 0; index < length; index++) copy[index] = deepClone(value[index]);
+    return copy;
+  }
+
+  const copy = {};
+  for (const key in value) {
+    if (Object.hasOwn(value, key)) copy[key] = deepClone(value[key]);
+  }
+  return copy;
 }
 
 function approximatelyEqual(a, b, epsilon = 1e-9) {
@@ -1127,6 +1138,27 @@ export class ImageDocument {
   }
 
   _mutate(callback) {
+    if (this._transaction) {
+      const previousWidth = this.width;
+      const previousHeight = this.height;
+      const previousSelectionId = this.selectionId;
+      const previousAnnotations = this.annotations.slice();
+      const previousTransforms = this.transforms.slice();
+
+      try {
+        const result = callback();
+        this._repairSelection();
+        return result;
+      } catch (error) {
+        this.width = previousWidth;
+        this.height = previousHeight;
+        this.selectionId = previousSelectionId;
+        this.annotations = previousAnnotations;
+        this.transforms = previousTransforms;
+        throw error;
+      }
+    }
+
     const before = this._captureState();
     const beforeFingerprint = stateFingerprint(before);
     let result;
@@ -1141,7 +1173,7 @@ export class ImageDocument {
 
     const changed = beforeFingerprint !== this._fingerprint();
 
-    if (changed && !this._transaction) {
+    if (changed) {
       this._pushUndo(before);
       this._redoStack = [];
     }
@@ -1200,6 +1232,25 @@ export class ImageDocument {
 
       this.annotations[index] = normalizeAnnotation(merged, { id: current.id });
       return this.annotations[index];
+    });
+  }
+
+  appendPencilPoint(id, point) {
+    const annotationId = String(id ?? '');
+    const annotation = this.annotations.find((item) => item.id === annotationId);
+
+    if (annotation?.type !== 'pencil') return false;
+
+    const normalized = normalizePoint(point);
+
+    if (this._transaction) {
+      annotation.points.push(normalized);
+      return annotation;
+    }
+
+    return this._mutate(() => {
+      annotation.points.push(normalized);
+      return annotation;
     });
   }
 

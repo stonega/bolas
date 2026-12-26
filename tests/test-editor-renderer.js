@@ -9,12 +9,16 @@ import {
   compositionPointToImage,
   editorSurfaceDimensions,
   encodePixbufPng,
+  encodePixbufPngAsync,
   exportCompositionPng,
   exportDocumentPng,
   fittedSurfaceGeometry,
   imageBoundsInComposition,
   imagePointToComposition,
+  loadImageSourceAsync,
   loadImageSourceBytes,
+  renderCanvasAnnotationsToSurface,
+  renderCompositionBackdropToSurface,
   renderCompositionToSurface,
   renderDocumentToSurface,
   saveCompositionForShare,
@@ -111,7 +115,49 @@ try {
     composition.getWidth() === 1600 && composition.getHeight() === 900,
     'composition preview size is incorrect',
   );
+
+  // Verify the 3-tier preview layer helpers match renderCompositionToSurface bit-for-bit.
+  const layeredImage = renderDocumentToSurface(sourcePixbuf, document);
+  const layeredBackdrop = renderCompositionBackdropToSurface(
+    layeredImage,
+    canvasDocument.transforms,
+    compositionOptions,
+  );
+  const layeredFinal = renderCanvasAnnotationsToSurface(layeredBackdrop, canvasDocument);
+  layeredImage.finish();
+  layeredBackdrop.finish();
+  composition.writeToPNG(workspaceBeforePath);
+  layeredFinal.writeToPNG(workspaceAfterPath);
   composition.finish();
+  layeredFinal.finish();
+  const [, directCompositionBytes] = GLib.file_get_contents(workspaceBeforePath);
+  const [, layeredCompositionBytes] = GLib.file_get_contents(workspaceAfterPath);
+  assert(
+    GLib.compute_checksum_for_bytes(
+      GLib.ChecksumType.SHA256,
+      new GLib.Bytes(directCompositionBytes),
+    ) ===
+      GLib.compute_checksum_for_bytes(
+        GLib.ChecksumType.SHA256,
+        new GLib.Bytes(layeredCompositionBytes),
+      ),
+    '3-tier layered preview composition differed from renderCompositionToSurface',
+  );
+
+  // Verify async PNG encoding and static PNG byte reuse on loadImageSourceAsync.
+  const asyncEncodedBytes = await encodePixbufPngAsync(sourcePixbuf);
+  const asyncRestored = loadImageSourceBytes(asyncEncodedBytes, { displayName: 'async.png' });
+  assert(
+    asyncRestored.width === 80 && asyncRestored.height === 60 && asyncRestored.sourcePngBytes,
+    'encodePixbufPngAsync round-trip failed',
+  );
+  sourcePixbuf.savev(sourcePath, 'png', [], []);
+  const asyncLoaded = await loadImageSourceAsync(sourcePath);
+  assert(
+    asyncLoaded.width === 80 && asyncLoaded.height === 60 && asyncLoaded.sourcePngBytes,
+    'loadImageSourceAsync did not retain reusable PNG bytes for static PNG',
+  );
+  removeIfPresent(sourcePath);
   const workspace = decodeImageWorkspace(
     encodeImageWorkspace(
       createImageWorkspace({

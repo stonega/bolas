@@ -240,6 +240,80 @@ try {
     'transparent bounds added a synthetic outline to the share image',
   );
 
+  // Verify pixbufHasTransparency ignores rowstride padding bytes and catches tail pixels.
+  const paddedWidth = 5;
+  const paddedHeight = 3;
+  const paddedStride = paddedWidth * 4 + 8;
+  const paddedOpaqueBytes = new Uint8Array(paddedStride * paddedHeight);
+  for (let y = 0; y < paddedHeight; y++) {
+    for (let x = 0; x < paddedWidth; x++) {
+      const idx = y * paddedStride + x * 4;
+      paddedOpaqueBytes[idx] = 20;
+      paddedOpaqueBytes[idx + 1] = 40;
+      paddedOpaqueBytes[idx + 2] = 60;
+      paddedOpaqueBytes[idx + 3] = 255;
+    }
+    // Trailing padding bytes stay 0 and must not be mistaken for transparent alpha.
+  }
+  const paddedOpaque = GdkPixbuf.Pixbuf.new_from_bytes(
+    new GLib.Bytes(paddedOpaqueBytes),
+    GdkPixbuf.Colorspace.RGB,
+    true,
+    8,
+    paddedWidth,
+    paddedHeight,
+    paddedStride,
+  );
+  assert(
+    !pixbufHasTransparency(paddedOpaque),
+    'zero rowstride padding bytes were misdetected as transparency',
+  );
+
+  const paddedTailTransparentBytes = paddedOpaqueBytes.slice();
+  paddedTailTransparentBytes[(paddedHeight - 1) * paddedStride + (paddedWidth - 1) * 4 + 3] = 254;
+  const paddedTailTransparent = GdkPixbuf.Pixbuf.new_from_bytes(
+    new GLib.Bytes(paddedTailTransparentBytes),
+    GdkPixbuf.Colorspace.RGB,
+    true,
+    8,
+    paddedWidth,
+    paddedHeight,
+    paddedStride,
+  );
+  assert(
+    pixbufHasTransparency(paddedTailTransparent),
+    'transparent pixel in padded row tail was missed',
+  );
+
+  const tailOpaqueBytes = new Uint8Array(7 * 3 * 4);
+  tailOpaqueBytes.fill(255);
+  tailOpaqueBytes[tailOpaqueBytes.length - 1] = 254;
+  const tailTransparent = GdkPixbuf.Pixbuf.new_from_bytes(
+    new GLib.Bytes(tailOpaqueBytes),
+    GdkPixbuf.Colorspace.RGB,
+    true,
+    8,
+    7,
+    3,
+    7 * 4,
+  );
+  assert(
+    pixbufHasTransparency(tailTransparent),
+    'transparent pixel in unrolled contiguous tail was missed',
+  );
+
+  const rgbNoAlpha = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, false, 8, 16, 16);
+  rgbNoAlpha.fill(0x224466ff);
+  assert(!pixbufHasTransparency(rgbNoAlpha), 'RGB pixbuf without alpha was treated as transparent');
+
+  // Exercise pre-scaled background cache LRU eviction across >8 entries.
+  const lruSurface = new Cairo.ImageSurface(Cairo.Format.ARGB32, 320, 240);
+  const lruContext = new Cairo.Context(lruSurface);
+  for (const preset of BACKGROUND_PRESETS) paintShareBackground(lruContext, 320, 240, preset.id);
+  paintShareBackground(lruContext, 320, 240, 'aurora');
+  lruContext.$dispose();
+  lruSurface.finish();
+
   const exported = exportShareImage(source, outputPath, {
     padding: 0.1,
     presetId: 'aurora',

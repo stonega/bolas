@@ -1,8 +1,12 @@
 import Adw from 'gi://Adw?version=1';
+import GLib from 'gi://GLib?version=2.0';
 import Gtk from 'gi://Gtk?version=4.0';
 
 import { BACKGROUND_PRESETS, MIN_BACKGROUND_GRID_COLUMNS, SHARE_RATIOS } from './presets.js';
 import { paintShareBackgroundSwatch, shareCanvasSize } from './renderer.js';
+
+const SHARE_PREFERENCE_DEBOUNCE_MS = 200;
+const DEBOUNCED_SHARE_OPTIONS = new Set(['cornerRadius', 'padding', 'shadowStrength']);
 
 function sectionLabel(label) {
   return new Gtk.Label({ css_classes: ['heading'], label, margin_top: 6, xalign: 0 });
@@ -78,8 +82,38 @@ export function createShareSettingsControls({
     orientation: Gtk.Orientation.VERTICAL,
     spacing: 14,
   });
+  const pendingPreferences = new Map();
+  let preferenceFlushId = 0;
+  const flushPreferences = () => {
+    if (preferenceFlushId) {
+      GLib.source_remove(preferenceFlushId);
+      preferenceFlushId = 0;
+    }
+    if (!preferences || pendingPreferences.size === 0) return;
+    const entries = Array.from(pendingPreferences.entries());
+    pendingPreferences.clear();
+    for (const [key, val] of entries) preferences.rememberShareOption(key, val);
+  };
+  controls.connect('destroy', () => flushPreferences());
+
   const changed = (name, value) => {
-    preferences?.rememberShareOption(name, value);
+    if (preferences) {
+      if (DEBOUNCED_SHARE_OPTIONS.has(name)) {
+        pendingPreferences.set(name, value);
+        if (preferenceFlushId) GLib.source_remove(preferenceFlushId);
+        preferenceFlushId = GLib.timeout_add(
+          GLib.PRIORITY_DEFAULT,
+          SHARE_PREFERENCE_DEBOUNCE_MS,
+          () => {
+            preferenceFlushId = 0;
+            flushPreferences();
+            return GLib.SOURCE_REMOVE;
+          },
+        );
+      } else {
+        preferences.rememberShareOption(name, value);
+      }
+    }
     onChange?.(name, value);
   };
 

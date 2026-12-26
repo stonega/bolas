@@ -6,7 +6,10 @@ import Cairo from 'cairo';
 import { backgroundPreset, shareRatio } from './presets.js';
 
 const APP_ID = 'io.github.stonega.Bolas';
+const MAX_SCALED_BACKGROUND_CACHE = 8;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
 const backgroundSurfaceCache = new Map();
+const scaledBackgroundCache = new Map();
 const transparencyCache = new WeakMap();
 
 export const SHARE_SHADOW_STYLES = Object.freeze([
@@ -68,19 +71,73 @@ export function pixbufHasTransparency(pixbuf) {
   const cached = transparencyCache.get(pixbuf);
   if (cached !== undefined) return cached;
 
-  const pixels = pixbuf.get_pixels();
+  const pixels = pixbuf.read_pixel_bytes().toArray();
   const channels = pixbuf.get_n_channels();
   const rowstride = pixbuf.get_rowstride();
   const width = pixbuf.get_width();
   const height = pixbuf.get_height();
   let transparent = false;
 
-  for (let y = 0; y < height && !transparent; y++) {
-    const row = y * rowstride;
-    for (let x = 0; x < width; x++) {
-      if (pixels[row + x * channels + channels - 1] < 255) {
-        transparent = true;
-        break;
+  if (
+    channels === 4 &&
+    IS_LITTLE_ENDIAN &&
+    (pixels.byteOffset & 3) === 0 &&
+    (rowstride & 3) === 0
+  ) {
+    const u32 = new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength >>> 2);
+
+    if (rowstride === width * 4) {
+      const total = width * height;
+      const limit4 = total & ~3;
+      let index = 0;
+
+      for (; index < limit4; index += 4) {
+        if ((u32[index] & u32[index + 1] & u32[index + 2] & u32[index + 3]) >>> 24 !== 255) {
+          transparent = true;
+          break;
+        }
+      }
+      if (!transparent) {
+        for (; index < total; index++) {
+          if (u32[index] >>> 24 !== 255) {
+            transparent = true;
+            break;
+          }
+        }
+      }
+    } else {
+      const rowStrideWords = rowstride >>> 2;
+      const width4 = width & ~3;
+
+      for (let y = 0; y < height && !transparent; y++) {
+        const row = y * rowStrideWords;
+        let x = 0;
+
+        for (; x < width4; x += 4) {
+          const base = row + x;
+          if ((u32[base] & u32[base + 1] & u32[base + 2] & u32[base + 3]) >>> 24 !== 255) {
+            transparent = true;
+            break;
+          }
+        }
+        if (!transparent) {
+          for (; x < width; x++) {
+            if (u32[row + x] >>> 24 !== 255) {
+              transparent = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+  } else {
+    for (let y = 0; y < height && !transparent; y++) {
+      const row = y * rowstride;
+      for (let x = 0; x < width; x++) {
+        if (pixels[row + x * channels + channels - 1] < 255) {
+          transparent = true;
+          break;
+        }
       }
     }
   }
@@ -224,8 +281,63 @@ function paintProceduralBackground(cr, width, height, preset) {
   gradient.$dispose?.();
 }
 
+function getCachedScaledBackground(preset, width, height) {
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) return null;
+
+  const cacheKey = `${preset.id}:${width}x${height}`;
+  const cached = scaledBackgroundCache.get(cacheKey);
+  if (cached) {
+    scaledBackgroundCache.delete(cacheKey);
+    scaledBackgroundCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  const surface = new Cairo.ImageSurface(Cairo.Format.ARGB32, width, height);
+  try {
+    const context = new Cairo.Context(surface);
+    try {
+      context.setAntialias(Cairo.Antialias.BEST);
+      if (preset.asset)
+        paintBackgroundSurface(context, loadBackgroundSurface(preset.asset), width, height);
+      else paintProceduralBackground(context, width, height, preset);
+    } finally {
+      context.$dispose();
+    }
+    surface.flush();
+  } catch (error) {
+    surface.finish();
+    throw error;
+  }
+
+  scaledBackgroundCache.set(cacheKey, surface);
+  if (scaledBackgroundCache.size > MAX_SCALED_BACKGROUND_CACHE) {
+    const oldestKey = scaledBackgroundCache.keys().next().value;
+    const evicted = scaledBackgroundCache.get(oldestKey);
+    scaledBackgroundCache.delete(oldestKey);
+    try {
+      evicted?.finish();
+    } catch {
+      // Surface may already have been finalized.
+    }
+  }
+  return surface;
+}
+
 export function paintShareBackground(cr, width, height, presetId = 'aurora') {
   const preset = backgroundPreset(presetId);
+  const cached = getCachedScaledBackground(preset, width, height);
+
+  if (cached) {
+    cr.save();
+    try {
+      cr.setSourceSurface(cached, 0, 0);
+      cr.rectangle(0, 0, width, height);
+      cr.fill();
+    } finally {
+      cr.restore();
+    }
+    return;
+  }
 
   if (preset.asset) {
     paintBackgroundSurface(cr, loadBackgroundSurface(preset.asset), width, height);
@@ -280,10 +392,58 @@ function paintShadowLayer(cr, x, y, width, height, radius, scale, style, strengt
   }
 }
 
-function paintShadow(cr, x, y, width, height, radius, scale, strength) {
-  // CSS paints the first declared shadow above the shadows that follow it.
-  for (let index = SHARE_SHADOW_STYLES.length - 1; index >= 0; index--)
-    paintShadowLayer(cr, x, y, width, height, radius, scale, SHARE_SHADOW_STYLES[index], strength);
+function paintShadow(
+  cr,
+  x,
+  y,
+  width,
+  height,
+  radius,
+  scale,
+  strength,
+  canvasWidth = 0,
+  canvasHeight = 0,
+) {
+  const inset = Math.max(2, Math.ceil(2 * scale));
+  const innerWidth = width - inset * 2;
+  const innerHeight = height - inset * 2;
+  const clipInterior = canvasWidth > 0 && canvasHeight > 0 && innerWidth > 0 && innerHeight > 0;
+
+  cr.save();
+  try {
+    if (clipInterior) {
+      // The opaque media rectangle immediately overwrites its interior; clipping
+      // it out avoids rasterizing 64 hidden full-area alpha-blended fills.
+      cr.setFillRule(Cairo.FillRule.EVEN_ODD);
+      cr.rectangle(0, 0, canvasWidth, canvasHeight);
+      roundedRectangle(
+        cr,
+        x + inset,
+        y + inset,
+        innerWidth,
+        innerHeight,
+        Math.max(0, radius - inset),
+      );
+      cr.clip();
+      cr.setFillRule(Cairo.FillRule.WINDING);
+    }
+
+    // CSS paints the first declared shadow above the shadows that follow it.
+    for (let index = SHARE_SHADOW_STYLES.length - 1; index >= 0; index--)
+      paintShadowLayer(
+        cr,
+        x,
+        y,
+        width,
+        height,
+        radius,
+        scale,
+        SHARE_SHADOW_STYLES[index],
+        strength,
+      );
+  } finally {
+    cr.restore();
+  }
 }
 
 function paintShareSource(
@@ -319,6 +479,8 @@ function paintShareSource(
       radius,
       outputScale,
       normalized.shadowStrength,
+      width,
+      height,
     );
 
   cr.save();
@@ -403,6 +565,8 @@ export function paintShareVideoBackdrop(
       layout.radius,
       layout.outputScale,
       layout.normalized.shadowStrength,
+      width,
+      height,
     );
   return layout;
 }

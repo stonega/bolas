@@ -52,13 +52,17 @@ container metadata. Encoder discovery is asynchronous. x264 uses CRF 23;
 OpenH264 uses 8 Mbit/s. WebM keeps the existing VP9 CRF 32 and Opus settings.
 Missing encoders produce an actionable error instead of silently changing format.
 
-Image export asynchronously encodes the immutable oriented source pixbuf into a
-private staging directory beside the destination. A JSON snapshot contains the
-image document, canvas document, composition options, and format. A separate GJS
-worker reconstructs both documents and invokes the existing full-resolution
-renderer. PNG retains alpha; JPEG composites onto white and uses quality 95.
-Image progress pulses through actual preparation, rendering, encoding, and
-finalization stages because the native image encoders do not expose percentages.
+Image export asynchronously writes the immutable oriented source pixbuf's raw
+pixel bytes (`source.raw`) into a private staging directory beside the
+destination alongside a JSON snapshot containing pixel metadata, the image
+document, canvas document, composition options, and format. A separate GJS
+worker reconstructs the `GdkPixbuf` directly from `source.raw` without an
+intermediate PNG encode/decode round-trip and invokes the existing
+full-resolution renderer. PNG retains alpha via `Cairo.ImageSurface.writeToPNG`;
+JPEG composites onto white, converts directly via `Gdk.pixbuf_get_from_surface`,
+and encodes at quality 95 without a temporary PNG round-trip. Image progress
+pulses through actual preparation, rendering, encoding, and finalization stages
+because the native image encoders do not expose percentages.
 
 Only a completed, mode-0600 file is moved to the destination with
 `Gio.FileCopyFlags.NONE`; an existing destination, including one created during

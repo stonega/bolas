@@ -1,11 +1,32 @@
-import GdkPixbuf from 'gi://GdkPixbuf?version=2.0';
 import Gio from 'gi://Gio?version=2.0';
 import GLib from 'gi://GLib?version=2.0';
 
 import { exportFormat } from '../model/export.js';
 import { checkExportCancellation, runExportProcess } from './export-process.js';
 
-async function saveSource(pixbuf, file, cancellable) {
+async function writeBytesAsync(stream, bytes, cancellable) {
+  const total = bytes.get_size();
+  let offset = 0;
+
+  while (offset < total) {
+    const chunk = offset === 0 ? bytes : GLib.Bytes.new_from_bytes(bytes, offset, total - offset);
+    const written = await new Promise((resolve, reject) => {
+      stream.write_bytes_async(chunk, GLib.PRIORITY_DEFAULT, cancellable, (source, result) => {
+        try {
+          resolve(source.write_bytes_finish(result));
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+
+    if (written <= 0) throw new Error('Could not write temporary image export data.');
+    offset += written;
+  }
+}
+
+async function saveSourcePixels(pixbuf, file, cancellable) {
+  const bytes = pixbuf.read_pixel_bytes();
   const stream = await new Promise((resolve, reject) => {
     file.create_async(
       Gio.FileCreateFlags.PRIVATE,
@@ -21,15 +42,7 @@ async function saveSource(pixbuf, file, cancellable) {
     );
   });
   try {
-    await new Promise((resolve, reject) => {
-      pixbuf.save_to_streamv_async(stream, 'png', [], [], cancellable, (_source, result) => {
-        try {
-          resolve(GdkPixbuf.Pixbuf.save_to_stream_finish(result));
-        } catch (error) {
-          reject(error);
-        }
-      });
-    });
+    await writeBytesAsync(stream, bytes, cancellable);
   } finally {
     await new Promise((resolve, reject) => {
       stream.close_async(GLib.PRIORITY_DEFAULT, null, (source, result) => {
@@ -73,6 +86,15 @@ export async function exportEditedImage({
     canvas: canvasDocument?.toJSON() ?? null,
     share,
     format,
+    source: {
+      bitsPerSample: sourcePixbuf.get_bits_per_sample(),
+      colorspace: sourcePixbuf.get_colorspace(),
+      hasAlpha: sourcePixbuf.get_has_alpha(),
+      height: sourcePixbuf.get_height(),
+      nChannels: sourcePixbuf.get_n_channels(),
+      rowstride: sourcePixbuf.get_rowstride(),
+      width: sourcePixbuf.get_width(),
+    },
   });
   const directory = GLib.path_get_dirname(targetPath);
   if (GLib.mkdir_with_parents(directory, 0o700) !== 0)
@@ -84,12 +106,12 @@ export async function exportEditedImage({
     GLib.rmdir(staging);
     throw new Error('Could not secure temporary image export files.');
   }
-  const sourceFile = Gio.File.new_for_path(GLib.build_filenamev([staging, 'source.png']));
+  const sourceFile = Gio.File.new_for_path(GLib.build_filenamev([staging, 'source.raw']));
   const snapshotFile = Gio.File.new_for_path(GLib.build_filenamev([staging, 'snapshot.json']));
   const outputPath = GLib.build_filenamev([staging, 'output']);
   try {
     onProgress?.({ fraction: null, message: 'Preparing image…' });
-    await saveSource(sourcePixbuf, sourceFile, cancellable);
+    await saveSourcePixels(sourcePixbuf, sourceFile, cancellable);
     await new Promise((resolve, reject) => {
       snapshotFile.replace_contents_async(
         new TextEncoder().encode(snapshot),
@@ -127,7 +149,7 @@ export async function exportEditedImage({
     onProgress?.({ fraction: 1, message: 'Export complete' });
     return { path: targetPath, mimeType: selectedFormat.mimeType };
   } finally {
-    for (const name of ['source.png', 'snapshot.json', 'render.png', 'output']) {
+    for (const name of ['source.raw', 'source.png', 'snapshot.json', 'render.png', 'output']) {
       const path = GLib.build_filenamev([staging, name]);
       if (GLib.file_test(path, GLib.FileTest.EXISTS)) GLib.unlink(path);
     }
