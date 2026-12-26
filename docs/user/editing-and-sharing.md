@@ -112,9 +112,9 @@ MP4 uses H.264/AAC and requires a compatible FFmpeg encoder on the system.
 Choose a file type, click **Export**, and choose a new filename and location.
 The filename extension follows the selected type. Existing files are never replaced.
 
-The modal stays open while exporting. Videos show an encoding percentage; images
-show a pulsing progress bar. The current stage appears below the bar in smaller,
-gray text. **Cancel** (or Escape) stops
+The modal stays open while exporting. Videos show an encoding percentage beside
+the progress bar; images show a pulsing progress bar. The current stage appears
+below the bar in smaller, gray text. **Cancel** (or Escape) stops
 the export and cleans up incomplete output. A successful export shows **100%**
 and **Done**. If an export fails, the dialog explains the error and lets you retry
 or choose another format. Ctrl+Shift+E opens this dialog in either editor.

@@ -8,9 +8,30 @@ replaced when the user chooses another format. Non-local chooser results are
 rejected explicitly.
 
 The modal's primary action is labeled Export. Its action row gives Cancel and
-Export/Done buttons a minimum height of 44 logical pixels. Progress status appears below the
-bar with the native caption and dim-label styles for smaller, muted gray text.
-Errors retain the error style for visibility.
+Export/Done buttons a minimum height of 44 logical pixels. Progress uses a
+cohesive vertical block (`spacing: 6`) containing a horizontal progress row
+above a full-width status label:
+
+- The progress row pairs an expanding `Gtk.ProgressBar` (`show_text: false`,
+  vertically centered, with an `Export progress` accessible label and dynamic
+  accessible description) with a right-aligned, vertically centered `Gtk.Label`
+  styled with native `caption`, `dim-label`, and `numeric` classes for the
+  inline percentage (`0%`–`100%`).
+- During indeterminate pulsing (`fraction === null`), the percentage label is
+  hidden so the bar spans the full row width without a blank right gap.
+- During determinate progress (`0 <= fraction <= 1`) and `100%` completion, the
+  percentage label appears inline to the right of the bar.
+- In initial, file-chooser, cancelled, and error states, the progress row is
+  hidden, the fraction is reset to `0`, and the percentage label is hidden and
+  cleared.
+- Progress status appears below the progress row across the full dialog width
+  with native `caption` and `dim-label` styles for smaller, muted gray text.
+  Errors retain the `error` style for visibility.
+
+`exportProgressPresentation()` and `applyExportProgressPresentation()` in
+`src/window.js` encapsulate this state mapping so deterministic unit tests in
+`tests/test-export-dialog.js` verify every state without launching native
+dialogs or requiring a live desktop session.
 
 One cancellable covers the chooser and export. Format and Export controls are
 disabled while it is active, so repeated clicks cannot launch concurrent jobs.

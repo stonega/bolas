@@ -110,6 +110,13 @@ test(
 )
 
 test(
+  'export-dialog',
+  gjs,
+  args: ['-m', files('test-export-dialog.js')],
+  suite: 'unit',
+)
+
+test(
   'video-auto-focus',
   gjs,
   args: ['-m', files('test-video-auto-focus.js')],

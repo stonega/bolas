@@ -76,6 +76,59 @@ function isCancellation(error) {
   );
 }
 
+export function exportProgressPresentation({
+  fraction = null,
+  isError = false,
+  message = '',
+  showProgress = false,
+} = {}) {
+  const statusText = String(message ?? '');
+  const statusVisible = statusText.length > 0;
+  const progressVisible = Boolean(showProgress);
+  const clampedFraction =
+    progressVisible && typeof fraction === 'number' && Number.isFinite(fraction)
+      ? Math.min(1, Math.max(0, fraction))
+      : null;
+  const pulse = progressVisible && clampedFraction === null;
+  const percentVisible = progressVisible && clampedFraction !== null;
+  const percentText = percentVisible ? `${Math.floor(clampedFraction * 100)}%` : '';
+
+  return {
+    fraction: clampedFraction ?? 0,
+    isError: Boolean(isError && statusVisible),
+    percentText,
+    percentVisible,
+    progressVisible,
+    pulse,
+    sectionVisible: progressVisible || statusVisible,
+    statusText,
+    statusVisible,
+  };
+}
+
+export function applyExportProgressPresentation(
+  { percent, progress, progressRow, progressSection, status },
+  state,
+  { startPulse, stopPulse } = {},
+) {
+  progressSection.set_visible(state.sectionVisible);
+  progressRow.set_visible(state.progressVisible);
+  percent.set_label(state.percentText);
+  percent.set_visible(state.percentVisible);
+  if (state.pulse) {
+    startPulse?.();
+  } else {
+    stopPulse?.();
+    progress.set_fraction(state.fraction);
+  }
+  status.set_label(state.statusText);
+  status.set_visible(state.statusVisible);
+  if (state.isError) status.add_css_class('error');
+  else status.remove_css_class('error');
+  progress.update_property?.([Gtk.AccessibleProperty.DESCRIPTION], [state.statusText]);
+  return state;
+}
+
 export function presentExportDialog({ parent, kind, stem, runExport, onClosed = null }) {
   const formats = EXPORT_FORMATS[kind];
   if (!formats) throw new Error('Choose an image or video to export.');
@@ -104,17 +157,44 @@ export function presentExportDialog({ parent, kind, stem, runExport, onClosed = 
   );
   group.add(formatRow);
   content.append(group);
+  const progressSection = new Gtk.Box({
+    orientation: Gtk.Orientation.VERTICAL,
+    spacing: 6,
+    visible: false,
+  });
+  const progressRow = new Gtk.Box({
+    orientation: Gtk.Orientation.HORIZONTAL,
+    spacing: 12,
+    valign: Gtk.Align.CENTER,
+    visible: false,
+  });
+  const progress = new Gtk.ProgressBar({
+    hexpand: true,
+    show_text: false,
+    valign: Gtk.Align.CENTER,
+  });
+  progress.update_property([Gtk.AccessibleProperty.LABEL], ['Export progress']);
+  const percent = new Gtk.Label({
+    css_classes: ['caption', 'dim-label', 'numeric'],
+    halign: Gtk.Align.END,
+    valign: Gtk.Align.CENTER,
+    width_chars: 4,
+    xalign: 1,
+    visible: false,
+  });
+  progressRow.append(progress);
+  progressRow.append(percent);
   const status = new Gtk.Label({
     css_classes: ['caption', 'dim-label'],
+    hexpand: true,
     xalign: 0,
     wrap: true,
     wrap_mode: Pango.WrapMode.WORD_CHAR,
     visible: false,
   });
-  const progress = new Gtk.ProgressBar({ show_text: true, visible: false });
-  progress.update_property([Gtk.AccessibleProperty.LABEL], ['Export progress']);
-  content.append(progress);
-  content.append(status);
+  progressSection.append(progressRow);
+  progressSection.append(status);
+  content.append(progressSection);
   const actions = new Gtk.Box({
     orientation: Gtk.Orientation.HORIZONTAL,
     height_request: 44,
@@ -136,27 +216,27 @@ export function presentExportDialog({ parent, kind, stem, runExport, onClosed = 
   let complete = false;
   let closeAfterCancel = false;
   let pulseId = 0;
+  const startPulse = () => {
+    if (pulseId) return;
+    progress.pulse();
+    pulseId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+      progress.pulse();
+      return GLib.SOURCE_CONTINUE;
+    });
+  };
   const stopPulse = () => {
     if (pulseId) GLib.source_remove(pulseId);
     pulseId = 0;
   };
+  const progressWidgets = { percent, progress, progressRow, progressSection, status };
+  const setProgressState = (options) =>
+    applyExportProgressPresentation(progressWidgets, exportProgressPresentation(options), {
+      startPulse,
+      stopPulse,
+    });
   const report = ({ fraction, message }) => {
     if (closed || active?.is_cancelled()) return;
-    status.set_label(message);
-    status.set_visible(true);
-    progress.set_visible(true);
-    if (fraction === null) {
-      progress.set_text('');
-      if (!pulseId)
-        pulseId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
-          progress.pulse();
-          return GLib.SOURCE_CONTINUE;
-        });
-    } else {
-      stopPulse();
-      progress.set_fraction(fraction);
-      progress.set_text(`${Math.floor(fraction * 100)}%`);
-    }
+    setProgressState({ fraction, message, showProgress: true });
   };
   const cancelExport = () => {
     if (!active) {
@@ -166,6 +246,7 @@ export function presentExportDialog({ parent, kind, stem, runExport, onClosed = 
     closeAfterCancel = true;
     active.cancel();
     stopPulse();
+    progressSection.set_visible(true);
     status.set_label('Cancelling export…');
     status.set_visible(true);
     cancel.set_sensitive(false);
@@ -189,11 +270,7 @@ export function presentExportDialog({ parent, kind, stem, runExport, onClosed = 
     dialog.set_can_close(false);
     formatRow.set_sensitive(false);
     submit.set_sensitive(false);
-    status.remove_css_class('error');
-    status.set_label('Choose where to save the export.');
-    status.set_visible(true);
-    progress.set_visible(false);
-    progress.set_fraction(0);
+    setProgressState({ message: 'Choose where to save the export.' });
     const filter = new Gtk.FileFilter({
       name: `${format.label} ${kind === 'image' ? 'Images' : 'Videos'}`,
     });
@@ -232,12 +309,13 @@ export function presentExportDialog({ parent, kind, stem, runExport, onClosed = 
       submit.set_label('Done');
     } catch (error) {
       if (closed) return;
-      progress.set_visible(false);
-      if (isCancellation(error) || active.is_cancelled()) status.set_label('Export cancelled.');
-      else {
-        status.set_label(error.message || 'Export failed. Try again.');
-        status.add_css_class('error');
-      }
+      if (isCancellation(error) || active.is_cancelled())
+        setProgressState({ message: 'Export cancelled.' });
+      else
+        setProgressState({
+          isError: true,
+          message: error.message || 'Export failed. Try again.',
+        });
     } finally {
       stopPulse();
       active = null;
