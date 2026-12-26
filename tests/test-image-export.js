@@ -6,7 +6,7 @@ import System from 'system';
 import { createAnnotation, ImageDocument } from '../src/editor/document.js';
 import { renderCompositionToSurface, renderDocumentToSurface } from '../src/editor/renderer.js';
 import { exportFormat, exportPathForFormat, videoExportProgress } from '../src/model/export.js';
-import { exportEditedImage } from '../src/services/image-export.js';
+import { exportEditedImage, writeBytesAsync } from '../src/services/image-export.js';
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -272,6 +272,31 @@ try {
   for (let entry = entries.next_file(null); entry; entry = entries.next_file(null))
     assert(!entry.get_name().startsWith('.bolas-export-'), 'staging directory leaked');
   entries.close(null);
+  // Verify partial write slicing under both native and fallback GLib.Bytes paths
+  for (const sliceOptions of [undefined, { glibBytesClass: {} }]) {
+    const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    const writtenChunks = [];
+    const fakeStream = {
+      write_bytes_async(chunk, _priority, _cancellable, callback) {
+        const chunkBytes = chunk.toArray();
+        const take = Math.min(3, chunkBytes.length);
+        writtenChunks.push(chunkBytes.slice(0, take));
+        callback(fakeStream, take);
+      },
+      write_bytes_finish(result) {
+        return result;
+      },
+    };
+    await writeBytesAsync(fakeStream, new GLib.Bytes(payload), null, sliceOptions);
+    const combined = Uint8Array.from(writtenChunks.flatMap((part) => Array.from(part)));
+    assert(
+      writtenChunks.length === 4 &&
+        combined.length === payload.length &&
+        combined.every((byte, index) => byte === payload[index]),
+      'writeBytesAsync partial write slicing corrupted output',
+    );
+  }
+
   print('image export formats, progress, cancellation, and atomic destinations are valid');
 } catch (error) {
   printerr(error.message);

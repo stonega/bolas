@@ -8,6 +8,7 @@ import {
   WORKSPACE_MAGIC_TEXT,
 } from '../model/workspace.js';
 import { normalizeVideoWorkspace } from '../video/workspace.js';
+import { hasZeroCopyGLibBytesSlice, sliceGLibBytes } from './glib-bytes.js';
 
 export { hasWorkspaceMagic, WORKSPACE_MAGIC_TEXT };
 export const MAX_WORKSPACE_FILE_BYTES = 192 * 1024 * 1024;
@@ -25,11 +26,10 @@ function requireLocalPath(path) {
   return normalized;
 }
 
-function toGLibBytes(value) {
-  if (value instanceof GLib.Bytes) return value;
-  if (value instanceof Uint8Array) return new GLib.Bytes(value);
+function toUint8Array(value) {
+  if (value instanceof Uint8Array) return value;
   if (ArrayBuffer.isView(value))
-    return new GLib.Bytes(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
   throw new TypeError('Workspace file contents must be bytes.');
 }
 
@@ -131,21 +131,25 @@ export function decodeWorkspace(value) {
     if (size > MAX_WORKSPACE_FILE_BYTES)
       throw new Error('The workspace file is too large to open safely.');
     if (size < MAGIC.length) throw new Error('The selected file is not a Bolas workspace.');
-    const header = GLib.Bytes.new_from_bytes(value, 0, MAGIC.length).toArray();
-    if (!hasMagic(header)) throw new Error('The selected file is not a Bolas workspace.');
-    compressedBytes = GLib.Bytes.new_from_bytes(value, MAGIC.length, size - MAGIC.length);
+    if (hasZeroCopyGLibBytesSlice(value)) {
+      const header = sliceGLibBytes(value, 0, MAGIC.length).toArray();
+      if (!hasMagic(header)) throw new Error('The selected file is not a Bolas workspace.');
+      compressedBytes = sliceGLibBytes(value, MAGIC.length, size - MAGIC.length);
+    } else {
+      const bytesArray = value.toArray();
+      if (!hasMagic(bytesArray.subarray(0, MAGIC.length)))
+        throw new Error('The selected file is not a Bolas workspace.');
+      compressedBytes = new GLib.Bytes(bytesArray.subarray(MAGIC.length));
+    }
   } else {
-    const glibBytes = toGLibBytes(value);
-    const size = glibBytes.get_size();
+    const bytesArray = toUint8Array(value);
+    const size = bytesArray.byteLength;
     if (size > MAX_WORKSPACE_FILE_BYTES)
       throw new Error('The workspace file is too large to open safely.');
     if (size < MAGIC.length) throw new Error('The selected file is not a Bolas workspace.');
-    const header =
-      value instanceof Uint8Array
-        ? value.subarray(0, MAGIC.length)
-        : GLib.Bytes.new_from_bytes(glibBytes, 0, MAGIC.length).toArray();
-    if (!hasMagic(header)) throw new Error('The selected file is not a Bolas workspace.');
-    compressedBytes = GLib.Bytes.new_from_bytes(glibBytes, MAGIC.length, size - MAGIC.length);
+    if (!hasMagic(bytesArray.subarray(0, MAGIC.length)))
+      throw new Error('The selected file is not a Bolas workspace.');
+    compressedBytes = new GLib.Bytes(bytesArray.subarray(MAGIC.length));
   }
 
   const payload = gunzip(compressedBytes);

@@ -1,3 +1,4 @@
+import GLib from 'gi://GLib?version=2.0';
 import System from 'system';
 
 import { createAnnotation, ImageDocument } from '../src/editor/document.js';
@@ -8,6 +9,7 @@ import {
   normalizeImageWorkspace,
   workspaceSourceBytes,
 } from '../src/editor/workspace.js';
+import { hasZeroCopyGLibBytesSlice, sliceGLibBytes } from '../src/services/glib-bytes.js';
 import {
   decodeImageWorkspace,
   encodeImageWorkspace,
@@ -218,6 +220,65 @@ try {
     rejectedTruncated = true;
   }
   assert(rejectedTruncated, 'truncated workspace payload was accepted');
+
+  const restoredFromGLibBytes = decodeImageWorkspace(new GLib.Bytes(encoded));
+  assertBytesEqual(
+    workspaceSourceBytes(restoredFromGLibBytes),
+    sourceBytes,
+    'source bytes changed when decoding GLib.Bytes directly',
+  );
+
+  const sample = new GLib.Bytes(new Uint8Array([10, 20, 30, 40, 50, 60]));
+  assertBytesEqual(
+    sliceGLibBytes(sample, 2, 3).toArray(),
+    new Uint8Array([30, 40, 50]),
+    'default sliceGLibBytes returned wrong slice',
+  );
+  assert(
+    !hasZeroCopyGLibBytesSlice(sample, {}),
+    'fallback detection must report false when new_from_bytes is absent',
+  );
+  assertBytesEqual(
+    sliceGLibBytes(sample, 2, 3, { glibBytesClass: {} }).toArray(),
+    new Uint8Array([30, 40, 50]),
+    'fallback sliceGLibBytes returned wrong partial slice',
+  );
+  assertBytesEqual(
+    sliceGLibBytes(sample, 4, 0, { glibBytesClass: {} }).toArray(),
+    new Uint8Array(0),
+    'fallback sliceGLibBytes returned wrong empty slice',
+  );
+  assert(
+    sliceGLibBytes(sample, 0, 6, { glibBytesClass: {} }) === sample,
+    'full-range sliceGLibBytes should return original GLib.Bytes',
+  );
+  let instanceMethodUsed = false;
+  const instanceSliceable = {
+    get_size: () => 6,
+    new_from_bytes(offset, length) {
+      instanceMethodUsed = true;
+      return new GLib.Bytes(
+        new Uint8Array([10, 20, 30, 40, 50, 60]).subarray(offset, offset + length),
+      );
+    },
+  };
+  assert(
+    hasZeroCopyGLibBytesSlice(instanceSliceable, {}),
+    'instance new_from_bytes should count as zero-copy sliceable',
+  );
+  assertBytesEqual(
+    sliceGLibBytes(instanceSliceable, 1, 4, { glibBytesClass: {} }).toArray(),
+    new Uint8Array([20, 30, 40, 50]),
+    'instance-method sliceGLibBytes returned wrong slice',
+  );
+  assert(instanceMethodUsed, 'instance-method sliceGLibBytes was not invoked');
+  let rejectedOutOfRange = false;
+  try {
+    sliceGLibBytes(sample, 4, 5, { glibBytesClass: {} });
+  } catch (error) {
+    rejectedOutOfRange = error instanceof RangeError;
+  }
+  assert(rejectedOutOfRange, 'out-of-range sliceGLibBytes must throw RangeError');
 
   print('image workspace serialization is valid');
   System.exit(0);

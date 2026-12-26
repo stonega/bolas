@@ -68,6 +68,7 @@ install_data(
     'services/image-share.js',
     'services/image-thumbnail.js',
     'services/export-process.js',
+    'services/glib-bytes.js',
     'services/image-export.js',
     'services/image-export-worker.js',
     'services/media-share.js',

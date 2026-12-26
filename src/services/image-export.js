@@ -3,13 +3,15 @@ import GLib from 'gi://GLib?version=2.0';
 
 import { exportFormat } from '../model/export.js';
 import { checkExportCancellation, runExportProcess } from './export-process.js';
+import { sliceGLibBytes } from './glib-bytes.js';
 
-async function writeBytesAsync(stream, bytes, cancellable) {
+export async function writeBytesAsync(stream, bytes, cancellable, sliceOptions = undefined) {
   const total = bytes.get_size();
   let offset = 0;
 
   while (offset < total) {
-    const chunk = offset === 0 ? bytes : GLib.Bytes.new_from_bytes(bytes, offset, total - offset);
+    const chunk =
+      offset === 0 ? bytes : sliceGLibBytes(bytes, offset, total - offset, sliceOptions);
     const written = await new Promise((resolve, reject) => {
       stream.write_bytes_async(chunk, GLib.PRIORITY_DEFAULT, cancellable, (source, result) => {
         try {
