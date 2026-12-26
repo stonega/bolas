@@ -1,5 +1,5 @@
 Name:           bolas
-Version:        0.1.5
+Version:        0.1.6
 Release:        1%{?dist}
 Summary:        Native GNOME screenshot and video editor
 
@@ -76,6 +76,12 @@ glib-compile-schemas --strict --dry-run \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.stonega.Bolas.svg
 
 %changelog
+* Sat Dec 26 2026 Bolas maintainers <noreply@github.com> - 0.1.6-1
+- Align export dialog progress percentage inline with the progress bar
+- Optimize startup, workspace persistence, previews, and media folder thumbnails
+- Optimize image editor previews, share rendering, pencil strokes, and image export
+- Optimize video timeline, playback, auto-focus, thumbnails, and video export
+
 * Wed Sep 16 2026 Bolas maintainers <noreply@github.com> - 0.1.5-1
 - Version-only maintenance release with unchanged application behavior
 

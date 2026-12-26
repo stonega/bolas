@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.6] - 2026-12-26
+
+- Align the export dialog progress percentage inline with the progress bar.
+- Optimize startup, workspace persistence, previews, and media-folder
+  thumbnail loading.
+- Optimize image editing and export with a 3-tier preview pipeline, faster
+  share rendering, O(1) pencil strokes, and direct/raw image export paths.
+- Optimize video editing and export with timeline caching, smoother playback,
+  streamed auto-focus, prioritized thumbnail queueing, and staged video
+  export improvements.
+
 ## [0.1.5] - 2026-09-16
 
 - Publish a version-only maintenance release of the 0.1.4 application code.
