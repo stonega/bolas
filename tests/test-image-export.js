@@ -273,8 +273,15 @@ try {
     assert(!entry.get_name().startsWith('.bolas-export-'), 'staging directory leaked');
   entries.close(null);
   // Verify partial write slicing under both native and fallback GLib.Bytes paths
-  for (const sliceOptions of [undefined, { glibBytesClass: {} }]) {
-    const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  const partialPayload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  const partialCases = [
+    { bytes: new GLib.Bytes(partialPayload), sliceOptions: undefined },
+    {
+      bytes: { get_size: () => partialPayload.length, toArray: () => partialPayload },
+      sliceOptions: { glibBytesClass: {} },
+    },
+  ];
+  for (const { bytes, sliceOptions } of partialCases) {
     const writtenChunks = [];
     const fakeStream = {
       write_bytes_async(chunk, _priority, _cancellable, callback) {
@@ -287,12 +294,12 @@ try {
         return result;
       },
     };
-    await writeBytesAsync(fakeStream, new GLib.Bytes(payload), null, sliceOptions);
+    await writeBytesAsync(fakeStream, bytes, null, sliceOptions);
     const combined = Uint8Array.from(writtenChunks.flatMap((part) => Array.from(part)));
     assert(
       writtenChunks.length === 4 &&
-        combined.length === payload.length &&
-        combined.every((byte, index) => byte === payload[index]),
+        combined.length === partialPayload.length &&
+        combined.every((byte, index) => byte === partialPayload[index]),
       'writeBytesAsync partial write slicing corrupted output',
     );
   }

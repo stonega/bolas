@@ -228,28 +228,33 @@ try {
     'source bytes changed when decoding GLib.Bytes directly',
   );
 
-  const sample = new GLib.Bytes(new Uint8Array([10, 20, 30, 40, 50, 60]));
+  const sampleArray = new Uint8Array([10, 20, 30, 40, 50, 60]);
+  const sample = new GLib.Bytes(sampleArray);
   assertBytesEqual(
     sliceGLibBytes(sample, 2, 3).toArray(),
     new Uint8Array([30, 40, 50]),
     'default sliceGLibBytes returned wrong slice',
   );
+  const fallbackOnlyBytes = {
+    get_size: () => sampleArray.length,
+    toArray: () => sampleArray,
+  };
   assert(
-    !hasZeroCopyGLibBytesSlice(sample, {}),
+    !hasZeroCopyGLibBytesSlice(fallbackOnlyBytes, {}),
     'fallback detection must report false when new_from_bytes is absent',
   );
   assertBytesEqual(
-    sliceGLibBytes(sample, 2, 3, { glibBytesClass: {} }).toArray(),
+    sliceGLibBytes(fallbackOnlyBytes, 2, 3, { glibBytesClass: {} }).toArray(),
     new Uint8Array([30, 40, 50]),
     'fallback sliceGLibBytes returned wrong partial slice',
   );
   assertBytesEqual(
-    sliceGLibBytes(sample, 4, 0, { glibBytesClass: {} }).toArray(),
+    sliceGLibBytes(fallbackOnlyBytes, 4, 0, { glibBytesClass: {} }).toArray(),
     new Uint8Array(0),
     'fallback sliceGLibBytes returned wrong empty slice',
   );
   assert(
-    sliceGLibBytes(sample, 0, 6, { glibBytesClass: {} }) === sample,
+    sliceGLibBytes(fallbackOnlyBytes, 0, 6, { glibBytesClass: {} }) === fallbackOnlyBytes,
     'full-range sliceGLibBytes should return original GLib.Bytes',
   );
   let instanceMethodUsed = false;
