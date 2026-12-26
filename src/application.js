@@ -13,12 +13,33 @@ import {
   WORKSPACE_EXTENSION,
   WORKSPACE_MIME_TYPE,
 } from './config.js';
-import { presentImageEditor } from './editor/window.js';
 import { SUPPORTED_VIDEO_MIME_TYPES } from './model/media-file.js';
-import { captureScreenshot } from './services/screenshot-capture.js';
-import { readWorkspace } from './services/workspace-file.js';
-import { presentVideoEditor } from './video/window.js';
 import { BolasWindow } from './window.js';
+
+let imageEditorModulePromise = null;
+let screenshotCaptureModulePromise = null;
+let videoEditorModulePromise = null;
+let workspaceFileModulePromise = null;
+
+function loadImageEditorModule() {
+  imageEditorModulePromise ??= import('./editor/window.js');
+  return imageEditorModulePromise;
+}
+
+function loadVideoEditorModule() {
+  videoEditorModulePromise ??= import('./video/window.js');
+  return videoEditorModulePromise;
+}
+
+function loadWorkspaceFileModule() {
+  workspaceFileModulePromise ??= import('./services/workspace-file.js');
+  return workspaceFileModulePromise;
+}
+
+function loadScreenshotCaptureModule() {
+  screenshotCaptureModulePromise ??= import('./services/screenshot-capture.js');
+  return screenshotCaptureModulePromise;
+}
 
 function isCancellation(error) {
   return Boolean(
@@ -74,6 +95,7 @@ export const BolasApplication = GObject.registerClass(
     constructor() {
       super({ application_id: APP_ID, flags: Gio.ApplicationFlags.HANDLES_OPEN });
       this._captureCancellable = null;
+      this._editorOpenSerial = 0;
       this._mainWindow = null;
       this._styleProvider = null;
       this._workspaceOpenCancellable = null;
@@ -114,6 +136,7 @@ export const BolasApplication = GObject.registerClass(
         onOpen: () => this._chooseMedia(),
       });
       this._mainWindow.connect('destroy', () => {
+        this._editorOpenSerial++;
         this._captureCancellable?.cancel();
         this._captureCancellable = null;
         this._workspaceOpenCancellable?.cancel();
@@ -179,47 +202,82 @@ export const BolasApplication = GObject.registerClass(
       this._captureCancellable = cancellable;
       window.setCaptureBusy(true);
       try {
+        const { captureScreenshot } = await loadScreenshotCaptureModule();
+        if (this._captureCancellable !== cancellable) return;
         const path = await captureScreenshot({ cancellable });
-        if (path) window.showMedia(path);
+        if (path && this._mainWindow === window) window.showMedia(path);
       } catch (error) {
-        if (!isCancellation(error)) window.toast(error.message);
+        if (!isCancellation(error) && this._mainWindow === window) window.toast(error.message);
       } finally {
         if (this._captureCancellable === cancellable) this._captureCancellable = null;
         if (this._mainWindow === window) window.setCaptureBusy(false);
       }
     }
 
-    _openEditor(mediaPath, kind = 'image') {
+    async _openEditor(mediaPath, kind = 'image') {
       this._cancelWorkspaceOpen();
-      if (kind === 'video') {
-        presentVideoEditor({ parent: this._ensureMainWindow(), videoPath: mediaPath });
-        return;
-      }
       if (kind === 'workspace') {
         this._openWorkspace(mediaPath);
         return;
       }
-      presentImageEditor({
-        backgroundEnabled: true,
-        image: { path: mediaPath, sourceKind: 'local-image' },
-        parent: this._ensureMainWindow(),
-      });
+
+      const window = this._ensureMainWindow();
+      const serial = ++this._editorOpenSerial;
+      try {
+        if (kind === 'video') {
+          const { presentVideoEditor } = await loadVideoEditorModule();
+          if (this._editorOpenSerial !== serial || this._mainWindow !== window) return;
+          presentVideoEditor({ parent: window, videoPath: mediaPath });
+          return;
+        }
+        const { presentImageEditor } = await loadImageEditorModule();
+        if (this._editorOpenSerial !== serial || this._mainWindow !== window) return;
+        presentImageEditor({
+          backgroundEnabled: true,
+          image: { path: mediaPath, sourceKind: 'local-image' },
+          parent: window,
+        });
+      } catch (error) {
+        if (!isCancellation(error) && this._mainWindow === window) window.toast(error.message);
+      }
     }
 
     async _openWorkspace(workspacePath) {
       const window = this._ensureMainWindow();
+      const serial = ++this._editorOpenSerial;
       const cancellable = new Gio.Cancellable();
       this._workspaceOpenCancellable = cancellable;
       try {
-        const loaded = await readWorkspace(workspacePath, { cancellable });
+        const { readWorkspace } = await loadWorkspaceFileModule();
         if (this._workspaceOpenCancellable !== cancellable) return;
+        const loaded = await readWorkspace(workspacePath, { cancellable });
+        if (
+          this._workspaceOpenCancellable !== cancellable ||
+          this._editorOpenSerial !== serial ||
+          this._mainWindow !== window
+        )
+          return;
         if (loaded.workspace.kind === 'video') {
+          const { presentVideoEditor } = await loadVideoEditorModule();
+          if (
+            this._workspaceOpenCancellable !== cancellable ||
+            this._editorOpenSerial !== serial ||
+            this._mainWindow !== window
+          )
+            return;
           presentVideoEditor({
             parent: window,
             workspaceLoad: loaded,
             workspacePath,
           });
         } else {
+          const { presentImageEditor } = await loadImageEditorModule();
+          if (
+            this._workspaceOpenCancellable !== cancellable ||
+            this._editorOpenSerial !== serial ||
+            this._mainWindow !== window
+          )
+            return;
           presentImageEditor({
             parent: window,
             workspaceLoad: loaded,
@@ -227,13 +285,14 @@ export const BolasApplication = GObject.registerClass(
           });
         }
       } catch (error) {
-        if (!isCancellation(error)) window.toast(error.message);
+        if (!isCancellation(error) && this._mainWindow === window) window.toast(error.message);
       } finally {
         if (this._workspaceOpenCancellable === cancellable) this._workspaceOpenCancellable = null;
       }
     }
 
     _cancelWorkspaceOpen() {
+      this._editorOpenSerial++;
       this._workspaceOpenCancellable?.cancel();
       this._workspaceOpenCancellable = null;
     }

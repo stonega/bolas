@@ -93,17 +93,20 @@ media stack; recognizing a container does not imply that every codec inside it
 is installed.
 
 The main window also exposes a right-side media drawer with a native
-`Adw.ViewSwitcher` at the top. Its Screenshots tab monitors the standard
+`Adw.ViewSwitcher` at the top, initialized lazily on first open so hidden
+directory monitors do not add startup I/O. Its Screenshots tab monitors the standard
 `Pictures/Screenshots` directory and admits supported image extensions. Its
 Screencasts tab independently monitors `Videos/Screencasts` and admits supported
 video extensions. Each `Gtk.DirectoryList` loads without blocking the GTK main
 loop. The drawer occupies most of the window width, with a 600 px minimum, so its
 two-column grid remains useful rather than collapsing into a narrow strip. Every
-image and recording preview uses the same responsive 16:9 frame. Recordings use
-a bounded two-job FFmpeg queue to extract one representative frame into a
-private, size-limited cache.
-Recycled grid cells cancel queued or active work, and recordings that cannot be
-decoded retain a video-marker fallback. Selecting either kind enters the same
+image and recording preview uses the same responsive 16:9 frame. Screenshots use
+a bounded asynchronous thumbnail queue (`services/image-thumbnail.js`) that
+decodes and scales previews off the main loop into a private, size-limited cache;
+recordings use a bounded two-job FFmpeg queue to extract one representative frame
+into a private, size-limited cache.
+Recycled or unmapped grid cells cancel queued or active work, and items that cannot
+be decoded retain their marker fallback. Selecting either kind enters the same
 validated file-open path as the chooser.
 
 Saved video workspaces use that same bounded thumbnail service to capture the
@@ -355,8 +358,8 @@ a three-column minimum so every preset remains easy to scan.
 - Portal captures are copied into private cache files with user-only permissions.
 - Managed editor files are private user data; transient share files live in cache.
 - Transient edited videos are written below the private user cache before app handoff.
-- Cached screencast preview frames use hashed filenames, user-only permissions,
-  and a bounded entry count below the private user cache.
+- Cached image and screencast preview frames use hashed filenames, user-only permissions,
+  and bounded entry counts below the private user cache.
 - Edited video exports omit source-container metadata and use user-only file permissions.
 - Editor and image-composition preferences contain option values only, never image
   contents or paths.

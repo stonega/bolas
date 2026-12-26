@@ -70,6 +70,24 @@ try {
   });
   assert(copied.width === 67 && copied.height === 50, 'PNG workspace cover was not bounded');
   assertPrivate(previewPath, 'copied workspace preview permissions are not private');
+
+  // Already-bounded PNG takes the fast-path atomic copy without re-encoding
+  const [, beforeFastCopy] = GLib.file_get_contents(previewPath);
+  const fastCopied = writeWorkspacePreviewFromPng(workspacePath, previewPath, {
+    maxHeight: 400,
+    maxWidth: 640,
+  });
+  const [, afterFastCopy] = GLib.file_get_contents(previewPath);
+  assert(
+    fastCopied.width === 67 && fastCopied.height === 50,
+    'fast-path PNG cover dimensions changed',
+  );
+  assert(
+    beforeFastCopy.length === afterFastCopy.length &&
+      beforeFastCopy.every((byte, index) => byte === afterFastCopy[index]),
+    'already-bounded PNG cover should copy without re-encoding',
+  );
+  assertPrivate(previewPath, 'fast-copied workspace preview permissions are not private');
   assert(removeWorkspacePreview(workspacePath), 'workspace preview was not removed');
   assert(!removeWorkspacePreview(workspacePath), 'workspace preview removal is not idempotent');
 

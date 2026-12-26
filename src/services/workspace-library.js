@@ -94,6 +94,23 @@ export function isManagedWorkspacePath(
   return parent === library && isWorkspaceLibraryName(GLib.path_get_basename(normalized));
 }
 
+function existingDirectoryNames(directory) {
+  const names = new Set();
+  const enumerator = Gio.File.new_for_path(directory).enumerate_children(
+    Gio.FILE_ATTRIBUTE_STANDARD_NAME,
+    Gio.FileQueryInfoFlags.NONE,
+    null,
+  );
+  try {
+    for (let info = enumerator.next_file(null); info; info = enumerator.next_file(null)) {
+      names.add(info.get_name());
+    }
+  } finally {
+    enumerator.close(null);
+  }
+  return names;
+}
+
 export function nextManagedWorkspacePath(
   sourceName,
   dataDirectory = GLib.get_user_data_dir(),
@@ -101,15 +118,21 @@ export function nextManagedWorkspacePath(
 ) {
   const directory = ensureManagedWorkspaceDirectory(dataDirectory, appId);
   const stem = workspaceStem(sourceName);
+  const firstBasename = `${stem}${WORKSPACE_EXTENSION}`;
+  const firstPath = GLib.build_filenamev([directory, firstBasename]);
+  if (
+    !GLib.file_test(firstPath, GLib.FileTest.EXISTS) &&
+    !GLib.file_test(`${firstPath}~`, GLib.FileTest.EXISTS)
+  ) {
+    return firstPath;
+  }
 
-  for (let sequence = 1; sequence <= 9999; sequence++) {
-    const suffix = sequence === 1 ? '' : `-${sequence}`;
-    const path = GLib.build_filenamev([directory, `${stem}${suffix}${WORKSPACE_EXTENSION}`]);
-    if (
-      !Gio.File.new_for_path(path).query_exists(null) &&
-      !Gio.File.new_for_path(`${path}~`).query_exists(null)
-    )
-      return path;
+  const existing = existingDirectoryNames(directory);
+  for (let sequence = 2; sequence <= 9999; sequence++) {
+    const basename = `${stem}-${sequence}${WORKSPACE_EXTENSION}`;
+    if (!existing.has(basename) && !existing.has(`${basename}~`)) {
+      return GLib.build_filenamev([directory, basename]);
+    }
   }
 
   return GLib.build_filenamev([

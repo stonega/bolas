@@ -14,7 +14,11 @@ const imagePath = GLib.build_filenamev([GLib.get_tmp_dir(), `bolas-media-${token
 const videoPath = GLib.build_filenamev([GLib.get_tmp_dir(), `bolas-media-${token}.mp4`]);
 const textPath = GLib.build_filenamev([GLib.get_tmp_dir(), `bolas-media-${token}.txt`]);
 const workspacePath = GLib.build_filenamev([GLib.get_tmp_dir(), `bolas-media-${token}.bolas`]);
-const temporaryPaths = [imagePath, videoPath, textPath, workspacePath];
+const renamedWorkspacePath = GLib.build_filenamev([
+  GLib.get_tmp_dir(),
+  `bolas-media-renamed-${token}.png`,
+]);
+const temporaryPaths = [imagePath, videoPath, textPath, workspacePath, renamedWorkspacePath];
 let exitCode = 0;
 
 try {
@@ -31,6 +35,7 @@ try {
   GLib.file_set_contents(videoPath, mp4Header);
   GLib.file_set_contents(textPath, 'not media');
   GLib.file_set_contents(workspacePath, new TextEncoder().encode(WORKSPACE_MAGIC_TEXT));
+  GLib.file_set_contents(renamedWorkspacePath, new TextEncoder().encode(WORKSPACE_MAGIC_TEXT));
 
   const image = inspectMediaPath(imagePath);
   assert(image.kind === 'image', 'PNG files must be identified as images');
@@ -48,6 +53,12 @@ try {
   const workspace = inspectMediaPath(workspacePath);
   assert(workspace.kind === 'workspace', '.bolas files must be identified as workspaces');
   assert(workspace.format === 'Bolas Workspace', 'the workspace format label is incorrect');
+
+  const renamedWorkspace = inspectMediaPath(renamedWorkspacePath);
+  assert(
+    renamedWorkspace.kind === 'workspace',
+    'a .bolas workspace renamed with an image extension must still be detected',
+  );
 
   let rejectedText = false;
   try {

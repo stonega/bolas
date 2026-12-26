@@ -66,6 +66,7 @@ install_data(
 install_data(
   files(
     'services/image-share.js',
+    'services/image-thumbnail.js',
     'services/export-process.js',
     'services/image-export.js',
     'services/image-export-worker.js',

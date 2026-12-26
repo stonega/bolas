@@ -2,14 +2,20 @@ import Gio from 'gi://Gio?version=2.0';
 import GLib from 'gi://GLib?version=2.0';
 
 import { normalizeImageWorkspace } from '../editor/workspace.js';
+import {
+  hasWorkspaceMagic,
+  hasWorkspaceMagicBytes,
+  WORKSPACE_MAGIC_TEXT,
+} from '../model/workspace.js';
 import { normalizeVideoWorkspace } from '../video/workspace.js';
 
-export const WORKSPACE_MAGIC_TEXT = 'BOLASWS\0';
+export { hasWorkspaceMagic, WORKSPACE_MAGIC_TEXT };
 export const MAX_WORKSPACE_FILE_BYTES = 192 * 1024 * 1024;
 export const MAX_WORKSPACE_PAYLOAD_BYTES = 256 * 1024 * 1024;
 
 const MAGIC = new TextEncoder().encode(WORKSPACE_MAGIC_TEXT);
-const CHUNK_SIZE = 64 * 1024;
+const CHUNK_SIZE = 512 * 1024;
+const GZIP_LEVEL = 1;
 
 function requireLocalPath(path) {
   const normalized = String(path ?? '').trim();
@@ -19,61 +25,62 @@ function requireLocalPath(path) {
   return normalized;
 }
 
-function bytesArray(value) {
-  if (value instanceof Uint8Array) return value;
-  if (value instanceof GLib.Bytes) return value.toArray();
+function toGLibBytes(value) {
+  if (value instanceof GLib.Bytes) return value;
+  if (value instanceof Uint8Array) return new GLib.Bytes(value);
   if (ArrayBuffer.isView(value))
-    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return new GLib.Bytes(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
   throw new TypeError('Workspace file contents must be bytes.');
 }
 
-function concatenate(parts, totalLength) {
-  const output = new Uint8Array(totalLength);
-  let offset = 0;
-  for (const part of parts) {
-    output.set(part, offset);
-    offset += part.length;
-  }
-  return output;
-}
-
-function gzip(bytes) {
+function gzipWithMagic(bytes) {
   const memory = Gio.MemoryOutputStream.new_resizable();
   const compressor = new Gio.ZlibCompressor({
     format: Gio.ZlibCompressorFormat.GZIP,
-    level: 6,
+    level: GZIP_LEVEL,
   });
-  const output = new Gio.ConverterOutputStream({ base_stream: memory, converter: compressor });
+  let output = null;
 
   try {
+    memory.write_all(MAGIC, null);
+    output = new Gio.ConverterOutputStream({ base_stream: memory, converter: compressor });
+    output.set_close_base_stream(false);
     output.write_all(bytes, null);
     output.close(null);
-    return memory.steal_as_bytes().toArray();
+    memory.close(null);
+    return memory.steal_as_bytes();
   } finally {
     try {
-      if (!output.is_closed()) output.close(null);
+      if (output && !output.is_closed()) output.close(null);
+    } catch {
+      // Preserve the compression error.
+    }
+    try {
+      if (!memory.is_closed()) memory.close(null);
     } catch {
       // Preserve the compression error.
     }
   }
 }
 
-function gunzip(bytes) {
-  const input = Gio.MemoryInputStream.new_from_bytes(new GLib.Bytes(bytes));
+function gunzip(glibBytes) {
+  const input = Gio.MemoryInputStream.new_from_bytes(glibBytes);
   const decompressor = new Gio.ZlibDecompressor({ format: Gio.ZlibCompressorFormat.GZIP });
   const stream = new Gio.ConverterInputStream({ base_stream: input, converter: decompressor });
-  const parts = [];
+  const output = Gio.MemoryOutputStream.new_resizable();
   let totalLength = 0;
 
   try {
     while (true) {
-      const part = stream.read_bytes(CHUNK_SIZE, null).toArray();
-      if (part.length === 0) break;
-      totalLength += part.length;
+      const part = stream.read_bytes(CHUNK_SIZE, null);
+      const length = part.get_size();
+      if (length === 0) break;
+      totalLength += length;
       if (totalLength > MAX_WORKSPACE_PAYLOAD_BYTES)
         throw new Error('The workspace expands beyond the safe size limit.');
-      parts.push(part);
+      output.write_bytes(part, null);
     }
+    output.close(null);
   } catch (error) {
     if (String(error.message ?? '').includes('safe size limit')) throw error;
     throw new Error(`The workspace payload is damaged: ${error.message}`);
@@ -83,15 +90,17 @@ function gunzip(bytes) {
     } catch {
       // The converter may already be closed after malformed input.
     }
+    try {
+      if (!output.is_closed()) output.close(null);
+    } catch {
+      // Preserve the decompression error.
+    }
   }
 
-  return concatenate(parts, totalLength);
+  return output.steal_as_bytes().toArray();
 }
 
-function hasMagic(bytes) {
-  if (bytes.length < MAGIC.length) return false;
-  return MAGIC.every((byte, index) => bytes[index] === byte);
-}
+const hasMagic = hasWorkspaceMagicBytes;
 
 function normalizeWorkspace(workspace) {
   if (workspace?.kind === 'image') return normalizeImageWorkspace(workspace);
@@ -99,26 +108,47 @@ function normalizeWorkspace(workspace) {
   throw new Error('This Bolas workspace uses an unsupported project kind.');
 }
 
-export function encodeWorkspace(workspace) {
-  const json = JSON.stringify(normalizeWorkspace(workspace));
+function encodeNormalizedWorkspaceBytes(normalized) {
+  const json = JSON.stringify(normalized);
   const payload = new TextEncoder().encode(json);
   if (payload.length > MAX_WORKSPACE_PAYLOAD_BYTES)
     throw new Error('The workspace is too large to save safely.');
 
-  const compressed = gzip(payload);
-  const encoded = concatenate([MAGIC, compressed], MAGIC.length + compressed.length);
-  if (encoded.length > MAX_WORKSPACE_FILE_BYTES)
+  const encoded = gzipWithMagic(payload);
+  if (encoded.get_size() > MAX_WORKSPACE_FILE_BYTES)
     throw new Error('The compressed workspace is too large to save safely.');
   return encoded;
 }
 
-export function decodeWorkspace(value) {
-  const bytes = bytesArray(value);
-  if (bytes.length > MAX_WORKSPACE_FILE_BYTES)
-    throw new Error('The workspace file is too large to open safely.');
-  if (!hasMagic(bytes)) throw new Error('The selected file is not a Bolas workspace.');
+export function encodeWorkspace(workspace) {
+  return encodeNormalizedWorkspaceBytes(normalizeWorkspace(workspace)).toArray();
+}
 
-  const payload = gunzip(bytes.slice(MAGIC.length));
+export function decodeWorkspace(value) {
+  let compressedBytes;
+  if (value instanceof GLib.Bytes) {
+    const size = value.get_size();
+    if (size > MAX_WORKSPACE_FILE_BYTES)
+      throw new Error('The workspace file is too large to open safely.');
+    if (size < MAGIC.length) throw new Error('The selected file is not a Bolas workspace.');
+    const header = GLib.Bytes.new_from_bytes(value, 0, MAGIC.length).toArray();
+    if (!hasMagic(header)) throw new Error('The selected file is not a Bolas workspace.');
+    compressedBytes = GLib.Bytes.new_from_bytes(value, MAGIC.length, size - MAGIC.length);
+  } else {
+    const glibBytes = toGLibBytes(value);
+    const size = glibBytes.get_size();
+    if (size > MAX_WORKSPACE_FILE_BYTES)
+      throw new Error('The workspace file is too large to open safely.');
+    if (size < MAGIC.length) throw new Error('The selected file is not a Bolas workspace.');
+    const header =
+      value instanceof Uint8Array
+        ? value.subarray(0, MAGIC.length)
+        : GLib.Bytes.new_from_bytes(glibBytes, 0, MAGIC.length).toArray();
+    if (!hasMagic(header)) throw new Error('The selected file is not a Bolas workspace.');
+    compressedBytes = GLib.Bytes.new_from_bytes(glibBytes, MAGIC.length, size - MAGIC.length);
+  }
+
+  const payload = gunzip(compressedBytes);
   let parsed;
   try {
     parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload));
@@ -129,23 +159,13 @@ export function decodeWorkspace(value) {
 }
 
 export function encodeImageWorkspace(workspace) {
-  return encodeWorkspace(normalizeImageWorkspace(workspace));
+  return encodeNormalizedWorkspaceBytes(normalizeImageWorkspace(workspace)).toArray();
 }
 
 export function decodeImageWorkspace(value) {
   const workspace = decodeWorkspace(value);
   if (workspace.kind !== 'image') throw new Error('This Bolas workspace is not an image project.');
   return workspace;
-}
-
-export function hasWorkspaceMagic(path) {
-  const localPath = requireLocalPath(path);
-  const stream = Gio.File.new_for_path(localPath).read(null);
-  try {
-    return hasMagic(stream.read_bytes(MAGIC.length, null).toArray());
-  } finally {
-    stream.close(null);
-  }
 }
 
 function fileEtag(file) {
@@ -163,9 +183,10 @@ function secureWorkspaceFiles(path) {
 }
 
 function replaceFileBytes(file, bytes, options = {}) {
+  const glibBytes = bytes instanceof GLib.Bytes ? bytes : new GLib.Bytes(bytes);
   return new Promise((resolve, reject) => {
     file.replace_contents_bytes_async(
-      new GLib.Bytes(bytes),
+      glibBytes,
       options.etag ?? null,
       Boolean(options.backup),
       Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION,
@@ -199,14 +220,14 @@ export function readWorkspace(path, { cancellable = null } = {}) {
   });
 }
 
-export async function writeWorkspace(
+async function writeNormalizedWorkspace(
   path,
-  workspace,
+  normalized,
   { cancellable = null, etag = null, replaceExisting = false } = {},
 ) {
   const localPath = requireLocalPath(path);
   const target = Gio.File.new_for_path(localPath);
-  const bytes = encodeWorkspace(workspace);
+  const bytes = encodeNormalizedWorkspaceBytes(normalized);
 
   if (replaceExisting) {
     if (!target.query_exists(cancellable))
@@ -249,6 +270,10 @@ export async function writeWorkspace(
   }
 }
 
+export async function writeWorkspace(path, workspace, options = {}) {
+  return writeNormalizedWorkspace(path, normalizeWorkspace(workspace), options);
+}
+
 export async function readImageWorkspace(path, options = {}) {
   const loaded = await readWorkspace(path, options);
   if (loaded.workspace.kind !== 'image')
@@ -257,5 +282,5 @@ export async function readImageWorkspace(path, options = {}) {
 }
 
 export function writeImageWorkspace(path, workspace, options = {}) {
-  return writeWorkspace(path, normalizeImageWorkspace(workspace), options);
+  return writeNormalizedWorkspace(path, normalizeImageWorkspace(workspace), options);
 }

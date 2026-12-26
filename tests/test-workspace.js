@@ -155,6 +155,42 @@ try {
   }
   assert(rejectedChecksum, 'asset checksum mismatch was accepted');
 
+  // Mutating an already-verified asset in place must invalidate its cache entry
+  const mutatedVerified = createImageWorkspace({
+    composition: { backgroundEnabled: false, settings: {} },
+    imageDocument: new ImageDocument({ height: 24, width: 32 }),
+    sourceBytes,
+    sourceMetadata: {
+      displayName: 'source.png',
+      height: 24,
+      originalMimeType: 'image/png',
+      width: 32,
+    },
+  });
+  assertBytesEqual(
+    workspaceSourceBytes(mutatedVerified),
+    sourceBytes,
+    'verified workspace asset bytes did not match',
+  );
+  mutatedVerified.source.asset.sha256 = 'f'.repeat(64);
+  let rejectedMutatedChecksum = false;
+  try {
+    decodeWorkspaceAsset(mutatedVerified.source.asset, 'Mutated verified source');
+  } catch {
+    rejectedMutatedChecksum = true;
+  }
+  assert(rejectedMutatedChecksum, 'in-place sha256 mutation bypassed verified asset cache');
+
+  mutatedVerified.source.asset.sha256 = workspace.source.asset.sha256;
+  mutatedVerified.source.asset.size = sourceBytes.length + 1;
+  let rejectedMutatedSize = false;
+  try {
+    decodeWorkspaceAsset(mutatedVerified.source.asset, 'Mutated size source');
+  } catch {
+    rejectedMutatedSize = true;
+  }
+  assert(rejectedMutatedSize, 'in-place size mutation bypassed verified asset cache');
+
   const future = JSON.parse(JSON.stringify(workspace));
   future.version = IMAGE_WORKSPACE_VERSION + 1;
   let rejectedFuture = false;

@@ -151,12 +151,15 @@ video frame is cached by source identity and timestamp before it is copied into
 the workspace sidecar.
 
 Each preview is bounded to 640 × 400, written through a uniquely named sibling
-temporary file, atomically replaced, and restricted to mode `0600`. The
-derivative is not part of the workspace schema and may be deleted without losing
+temporary file, atomically replaced, and restricted to mode `0600`. When a
+video cover PNG is already within those dimensions, `writeWorkspacePreviewFromPng`
+publishes an atomic private copy directly instead of decoding and re-encoding it.
+The derivative is not part of the workspace schema and may be deleted without losing
 edits. Recents accepts it only when its modification time is at least the
-workspace modification time; missing, stale, corrupt, and legacy previews use the
-fallback icon. A preview failure never invalidates an already successful
-workspace Save.
+workspace modification time, caches loaded preview textures by modification
+stamp to avoid redundant reloads when returning Home, and shows the fallback
+icon for missing, stale, corrupt, or legacy previews. A preview failure never
+invalidates an already successful workspace Save.
 
 Workspaces opened from Files, the command line, or the open dialog remain readable
 from any local path. If that path is outside the managed library, Save creates a

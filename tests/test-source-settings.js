@@ -48,6 +48,30 @@ try {
   const settings = Gio.Settings.new(APP_ID);
   assert(settings.get_boolean('share-shadow'), 'the compiled schema could not be loaded');
 
+  // Second launch with an unchanged schema reuses the compiled file without recompiling
+  const compiledFile = Gio.File.new_for_path(compiledPath);
+  const compiledMtimeBefore = compiledFile
+    .query_info('time::modified,time::modified-usec', Gio.FileQueryInfoFlags.NONE, null)
+    .get_modification_date_time()
+    .to_unix();
+  GLib.unsetenv('GSETTINGS_SCHEMA_DIR');
+  assert(
+    configureSourceSettings({
+      appId: APP_ID,
+      mainModuleUrl: Gio.File.new_for_path(`${sourceDirectory}/main.js`).get_uri(),
+    }),
+    'cached source-tree settings were not reused',
+  );
+  assert(GLib.getenv('GSETTINGS_SCHEMA_DIR') === targetDirectory, 'cached schema dir is incorrect');
+  const compiledMtimeAfter = compiledFile
+    .query_info('time::modified,time::modified-usec', Gio.FileQueryInfoFlags.NONE, null)
+    .get_modification_date_time()
+    .to_unix();
+  assert(
+    compiledMtimeAfter === compiledMtimeBefore,
+    'fresh compiled schema was unnecessarily rebuilt',
+  );
+
   GLib.setenv('GSETTINGS_SCHEMA_DIR', '/explicit/schema/directory', true);
   assert(
     !configureSourceSettings({

@@ -2,8 +2,8 @@ import Gio from 'gi://Gio?version=2.0';
 import GLib from 'gi://GLib?version=2.0';
 
 import { WORKSPACE_EXTENSION, WORKSPACE_MIME_TYPE } from '../config.js';
-import { hasWorkspaceMagic } from '../services/workspace-file.js';
 import { inspectImagePath } from './image-file.js';
+import { hasWorkspaceMagic } from './workspace.js';
 
 const VIDEO_FORMAT_LABELS = Object.freeze({
   'video/3gpp': '3GPP',
@@ -33,6 +33,16 @@ export function videoFormatLabel(mimeType, basename = '') {
   return VIDEO_FORMAT_LABELS[normalized] ?? extensionLabel(basename);
 }
 
+function workspaceResult(basename, resolvedPath) {
+  return {
+    basename,
+    format: 'Bolas Workspace',
+    kind: 'workspace',
+    mimeType: WORKSPACE_MIME_TYPE,
+    path: resolvedPath,
+  };
+}
+
 export function inspectMediaPath(path) {
   const resolvedPath = String(path ?? '');
   if (!resolvedPath || !GLib.path_is_absolute(resolvedPath)) {
@@ -40,36 +50,37 @@ export function inspectMediaPath(path) {
   }
 
   const file = Gio.File.new_for_path(resolvedPath);
-  if (!file.query_exists(null)) {
-    throw new Error('The selected file no longer exists.');
+  let info;
+  try {
+    info = file.query_info(
+      [Gio.FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE, Gio.FILE_ATTRIBUTE_STANDARD_TYPE].join(','),
+      Gio.FileQueryInfoFlags.NONE,
+      null,
+    );
+  } catch (error) {
+    if (error?.matches?.(Gio.io_error_quark(), Gio.IOErrorEnum.NOT_FOUND)) {
+      throw new Error('The selected file no longer exists.');
+    }
+    throw error;
   }
-
-  const info = file.query_info(
-    [Gio.FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE, Gio.FILE_ATTRIBUTE_STANDARD_TYPE].join(','),
-    Gio.FileQueryInfoFlags.NONE,
-    null,
-  );
   if (info.get_file_type() !== Gio.FileType.REGULAR) {
     throw new Error('Choose a regular image or video file.');
   }
 
   const contentType = info.get_content_type() ?? '';
   const mimeType = Gio.content_type_get_mime_type(contentType) ?? contentType;
+  const normalizedMime = mimeType.toLowerCase();
   const basename = GLib.path_get_basename(resolvedPath);
   const looksLikeWorkspace =
     mimeType === WORKSPACE_MIME_TYPE || basename.toLowerCase().endsWith(WORKSPACE_EXTENSION);
-  const workspaceMagic = hasWorkspaceMagic(resolvedPath);
-  if (looksLikeWorkspace || workspaceMagic) {
-    if (!workspaceMagic) throw new Error('The selected Bolas workspace is damaged.');
-    return {
-      basename,
-      format: 'Bolas Workspace',
-      kind: 'workspace',
-      mimeType: WORKSPACE_MIME_TYPE,
-      path: resolvedPath,
-    };
+
+  if (looksLikeWorkspace) {
+    if (!hasWorkspaceMagic(resolvedPath))
+      throw new Error('The selected Bolas workspace is damaged.');
+    return workspaceResult(basename, resolvedPath);
   }
-  if (mimeType.toLowerCase().startsWith('video/')) {
+
+  if (normalizedMime.startsWith('video/')) {
     return {
       basename,
       format: videoFormatLabel(mimeType, basename),
@@ -79,9 +90,18 @@ export function inspectMediaPath(path) {
     };
   }
 
+  if (!normalizedMime.startsWith('image/') && hasWorkspaceMagic(resolvedPath)) {
+    return workspaceResult(basename, resolvedPath);
+  }
+
   try {
     return { ...inspectImagePath(resolvedPath), kind: 'image', mimeType };
   } catch {
+    // Handle a .bolas workspace renamed with an image extension without
+    // paying for a magic read on every valid image.
+    if (normalizedMime.startsWith('image/') && hasWorkspaceMagic(resolvedPath)) {
+      return workspaceResult(basename, resolvedPath);
+    }
     throw new Error('The selected file is not a supported image, video, or Bolas workspace.');
   }
 }

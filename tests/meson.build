@@ -156,6 +156,13 @@ test(
 )
 
 test(
+  'image-thumbnail',
+  gjs,
+  args: ['-m', files('test-image-thumbnail.js')],
+  suite: 'unit',
+)
+
+test(
   'video-thumbnail',
   gjs,
   args: ['-m', files('test-video-thumbnail.js')],

@@ -23,6 +23,7 @@ import {
   screencastFolderPath,
   screenshotFolderPath,
 } from './model/screenshot-folder.js';
+import { ImageThumbnailQueue, isImageThumbnailCancellation } from './services/image-thumbnail.js';
 import { isVideoThumbnailCancellation, VideoThumbnailQueue } from './services/video-thumbnail.js';
 import {
   ensureManagedWorkspaceDirectory,
@@ -356,24 +357,76 @@ function recentWorkspaceDateLabel(modifiedSeconds) {
   return `Edited ${modified.format('%b %d, %Y')}`;
 }
 
+const MAX_PREVIEW_TEXTURE_CACHE = 64;
+const PREVIEW_TEXTURE_CACHE = new Map();
+
+function getCachedPreviewTexture(key) {
+  const texture = PREVIEW_TEXTURE_CACHE.get(key);
+  if (!texture) return null;
+  PREVIEW_TEXTURE_CACHE.delete(key);
+  PREVIEW_TEXTURE_CACHE.set(key, texture);
+  return texture;
+}
+
+function setCachedPreviewTexture(key, texture) {
+  PREVIEW_TEXTURE_CACHE.delete(key);
+  PREVIEW_TEXTURE_CACHE.set(key, texture);
+  if (PREVIEW_TEXTURE_CACHE.size > MAX_PREVIEW_TEXTURE_CACHE) {
+    const oldestKey = PREVIEW_TEXTURE_CACHE.keys().next().value;
+    if (oldestKey !== undefined) PREVIEW_TEXTURE_CACHE.delete(oldestKey);
+  }
+}
+
+function loadTextureAsync(file, cancellable) {
+  return new Promise((resolve, reject) => {
+    file.load_bytes_async(cancellable, (source, result) => {
+      try {
+        const [bytes] = source.load_bytes_finish(result);
+        resolve(Gdk.Texture.new_from_bytes(bytes));
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
+}
+
 function clearRecentWorkspacePreview(card) {
   card?._bolasPreviewBinding?.cancellable.cancel();
-  if (card) card._bolasPreviewBinding = null;
+  if (card) {
+    card._bolasPreviewBinding = null;
+    card._bolasPreviewStamp = null;
+  }
   const preview = card?._bolasPreview;
   preview?.get_child_by_name?.('preview')?.set_paintable(null);
   preview?.set_visible_child_name?.('fallback');
 }
 
-function bindRecentWorkspacePreview(card, workspacePath, workspaceModifiedSeconds) {
-  clearRecentWorkspacePreview(card);
+function bindRecentWorkspacePreview(
+  card,
+  workspacePath,
+  workspaceModifiedSeconds,
+  { preserveCurrent = false } = {},
+) {
+  if (preserveCurrent) {
+    card?._bolasPreviewBinding?.cancellable.cancel();
+    if (card) card._bolasPreviewBinding = null;
+  } else {
+    clearRecentWorkspacePreview(card);
+  }
+
   const preview = card._bolasPreview;
   const picture = preview.get_child_by_name('preview');
-  const file = Gio.File.new_for_path(workspacePreviewPath(workspacePath));
+  const previewPath = workspacePreviewPath(workspacePath);
+  const file = Gio.File.new_for_path(previewPath);
   const binding = { cancellable: new Gio.Cancellable() };
   card._bolasPreviewBinding = binding;
 
   file.query_info_async(
-    [Gio.FILE_ATTRIBUTE_STANDARD_TYPE, Gio.FILE_ATTRIBUTE_TIME_MODIFIED].join(','),
+    [
+      Gio.FILE_ATTRIBUTE_STANDARD_SIZE,
+      Gio.FILE_ATTRIBUTE_STANDARD_TYPE,
+      Gio.FILE_ATTRIBUTE_TIME_MODIFIED,
+    ].join(','),
     Gio.FileQueryInfoFlags.NONE,
     GLib.PRIORITY_DEFAULT,
     binding.cancellable,
@@ -382,17 +435,54 @@ function bindRecentWorkspacePreview(card, workspacePath, workspaceModifiedSecond
         const info = source.query_info_finish(result);
         if (card._bolasPreviewBinding !== binding) return;
         const previewModified = Number(info.get_attribute_uint64(Gio.FILE_ATTRIBUTE_TIME_MODIFIED));
+        const previewSize = Number(info.get_size());
         if (
           info.get_file_type() !== Gio.FileType.REGULAR ||
           previewModified < Number(workspaceModifiedSeconds ?? 0)
-        )
+        ) {
+          card._bolasPreviewStamp = null;
+          picture.set_paintable(null);
+          preview.set_visible_child_name('fallback');
           return;
-        picture.set_paintable(Gdk.Texture.new_from_file(source));
-        preview.set_visible_child_name('preview');
+        }
+
+        const stamp = `${previewPath}:${previewModified}:${previewSize}`;
+        if (card._bolasPreviewStamp === stamp && preview.get_visible_child_name() === 'preview')
+          return;
+
+        const cachedTexture = getCachedPreviewTexture(stamp);
+        if (cachedTexture) {
+          picture.set_paintable(cachedTexture);
+          card._bolasPreviewStamp = stamp;
+          preview.set_visible_child_name('preview');
+          return;
+        }
+
+        loadTextureAsync(source, binding.cancellable)
+          .then((texture) => {
+            if (card._bolasPreviewBinding !== binding) return;
+            setCachedPreviewTexture(stamp, texture);
+            picture.set_paintable(texture);
+            card._bolasPreviewStamp = stamp;
+            preview.set_visible_child_name('preview');
+          })
+          .catch((error) => {
+            if (card._bolasPreviewBinding !== binding || isCancellation(error)) return;
+            card._bolasPreviewStamp = null;
+            picture.set_paintable(null);
+            preview.set_visible_child_name('fallback');
+            const missing = error?.matches?.(Gio.io_error_quark(), Gio.IOErrorEnum.NOT_FOUND);
+            if (!missing) logError(error, 'Failed to load Bolas workspace preview');
+          });
       } catch (error) {
+        if (card._bolasPreviewBinding !== binding) return;
         const missing = error?.matches?.(Gio.io_error_quark(), Gio.IOErrorEnum.NOT_FOUND);
-        if (!isCancellation(error) && !missing)
-          logError(error, 'Failed to load Bolas workspace preview');
+        if (!isCancellation(error)) {
+          card._bolasPreviewStamp = null;
+          picture.set_paintable(null);
+          preview.set_visible_child_name('fallback');
+          if (!missing) logError(error, 'Failed to load Bolas workspace preview');
+        }
       }
     },
   );
@@ -400,34 +490,34 @@ function bindRecentWorkspacePreview(card, workspacePath, workspaceModifiedSecond
 
 function clearMediaFolderPreview(thumbnail) {
   const picture = thumbnail.get_child_by_name('preview');
-  const videoPreview = thumbnail._bolasVideoPreview;
+  const mediaPreview = thumbnail._bolasMediaPreview;
 
-  if (videoPreview) {
-    for (const signalId of videoPreview.signalIds) thumbnail.disconnect(signalId);
-    videoPreview.cancellable?.cancel();
-    thumbnail._bolasVideoPreview = null;
+  if (mediaPreview) {
+    for (const signalId of mediaPreview.signalIds) thumbnail.disconnect(signalId);
+    mediaPreview.cancellable?.cancel();
+    thumbnail._bolasMediaPreview = null;
   }
 
-  picture.set_file(null);
+  picture.set_paintable(null);
   thumbnail.set_visible_child_name('fallback');
 }
 
-function bindMediaFolderVideoPreview(thumbnail, file, info, thumbnailQueue) {
+function bindMediaFolderPreview(thumbnail, file, info, thumbnailQueue, isThumbnailCancellation) {
   clearMediaFolderPreview(thumbnail);
 
   const picture = thumbnail.get_child_by_name('preview');
   const preview = { cancellable: null, signalIds: [] };
-  thumbnail._bolasVideoPreview = preview;
+  thumbnail._bolasMediaPreview = preview;
 
   const stopPreview = () => {
-    if (thumbnail._bolasVideoPreview !== preview) return;
+    if (thumbnail._bolasMediaPreview !== preview) return;
     preview.cancellable?.cancel();
     preview.cancellable = null;
-    picture.set_file(null);
+    picture.set_paintable(null);
     thumbnail.set_visible_child_name('fallback');
   };
   const startPreview = () => {
-    if (thumbnail._bolasVideoPreview !== preview) return;
+    if (thumbnail._bolasMediaPreview !== preview) return;
     if (preview.cancellable) return;
 
     const cancellable = new Gio.Cancellable();
@@ -441,25 +531,41 @@ function bindMediaFolderVideoPreview(thumbnail, file, info, thumbnailQueue) {
       })
       .then((thumbnailPath) => {
         if (
-          thumbnail._bolasVideoPreview !== preview ||
+          thumbnail._bolasMediaPreview !== preview ||
+          preview.cancellable !== cancellable ||
+          !thumbnail.get_mapped()
+        )
+          return null;
+        const cached = getCachedPreviewTexture(thumbnailPath);
+        if (cached) return { texture: cached, thumbnailPath };
+        return loadTextureAsync(Gio.File.new_for_path(thumbnailPath), cancellable).then(
+          (texture) => ({ texture, thumbnailPath }),
+        );
+      })
+      .then((loaded) => {
+        if (
+          !loaded ||
+          thumbnail._bolasMediaPreview !== preview ||
           preview.cancellable !== cancellable ||
           !thumbnail.get_mapped()
         )
           return;
-        picture.set_file(Gio.File.new_for_path(thumbnailPath));
+        setCachedPreviewTexture(loaded.thumbnailPath, loaded.texture);
+        picture.set_paintable(loaded.texture);
         thumbnail.set_visible_child_name('preview');
       })
       .catch((error) => {
         if (
-          thumbnail._bolasVideoPreview !== preview ||
+          thumbnail._bolasMediaPreview !== preview ||
           preview.cancellable !== cancellable ||
-          isVideoThumbnailCancellation(error)
+          isThumbnailCancellation(error) ||
+          isCancellation(error)
         )
           return;
         thumbnail.set_visible_child_name('fallback');
       })
       .finally(() => {
-        if (thumbnail._bolasVideoPreview === preview && preview.cancellable === cancellable)
+        if (thumbnail._bolasMediaPreview === preview && preview.cancellable === cancellable)
           preview.cancellable = null;
       });
   };
@@ -484,6 +590,8 @@ export const BolasWindow = GObject.registerClass(
       this._onEdit = onEdit;
       this._onMediaChange = onMediaChange;
       this._onOpen = onOpen;
+      this._folderPanelBuilt = false;
+      this._imageThumbnailQueue = new ImageThumbnailQueue();
       this._videoThumbnailQueue = new VideoThumbnailQueue();
       this._workspaceChild = null;
       this._workspaceController = null;
@@ -571,13 +679,17 @@ export const BolasWindow = GObject.registerClass(
       this._stack.add_named(this._buildHomeView(), 'home');
       toolbarView.set_content(this._stack);
 
+      this._folderSidebarHost = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        vexpand: true,
+      });
       this._folderSplitView = new Adw.OverlaySplitView({
         content: toolbarView,
         enable_hide_gesture: true,
         enable_show_gesture: true,
         pin_sidebar: false,
         show_sidebar: false,
-        sidebar: this._buildScreenshotFolderPanel(),
+        sidebar: this._folderSidebarHost,
         sidebar_position: Gtk.PackType.END,
       });
       this._folderSplitView.set_min_sidebar_width(MEDIA_FOLDER_SIDEBAR_MIN_WIDTH);
@@ -585,6 +697,7 @@ export const BolasWindow = GObject.registerClass(
       this._folderSplitView.set_sidebar_width_fraction(MEDIA_FOLDER_SIDEBAR_WIDTH_FRACTION);
       this._folderSplitView.connect('notify::show-sidebar', () => {
         const visible = this._folderSplitView.get_show_sidebar();
+        if (visible) this._ensureScreenshotFolderPanel();
         if (this._folderButton.get_active() !== visible) this._folderButton.set_active(visible);
         this._folderButton.set_tooltip_text(
           visible ? 'Collapse Media Folders' : 'Show Media Folders',
@@ -965,7 +1078,9 @@ export const BolasWindow = GObject.registerClass(
     _refreshRecentWorkspacePreviews() {
       for (const card of this._recentWorkspaceCards ?? []) {
         if (!card._bolasWorkspacePath) continue;
-        bindRecentWorkspacePreview(card, card._bolasWorkspacePath, card._bolasWorkspaceModified);
+        bindRecentWorkspacePreview(card, card._bolasWorkspacePath, card._bolasWorkspaceModified, {
+          preserveCurrent: true,
+        });
       }
     }
 
@@ -1007,6 +1122,12 @@ export const BolasWindow = GObject.registerClass(
         this._recentPageHeader?.set_visible(false);
         this._homeContentStack.set_visible_child_name('empty');
       }
+    }
+
+    _ensureScreenshotFolderPanel() {
+      if (this._folderPanelBuilt) return;
+      this._folderPanelBuilt = true;
+      this._folderSidebarHost.append(this._buildScreenshotFolderPanel());
     }
 
     _buildScreenshotFolderPanel() {
@@ -1115,6 +1236,8 @@ export const BolasWindow = GObject.registerClass(
         model: sortedMedia,
       });
 
+      const fallbackIconName =
+        previewKind === 'image' ? 'image-x-generic-symbolic' : 'video-x-generic-symbolic';
       const factory = new Gtk.SignalListItemFactory();
       factory.connect('setup', (_factory, listItem) => {
         const cell = new Gtk.Box({
@@ -1136,7 +1259,7 @@ export const BolasWindow = GObject.registerClass(
         thumbnail.add_named(
           new Gtk.Image({
             css_classes: ['dim-label'],
-            icon_name: 'video-x-generic-symbolic',
+            icon_name: fallbackIconName,
             pixel_size: 44,
           }),
           'fallback',
@@ -1162,19 +1285,23 @@ export const BolasWindow = GObject.registerClass(
         const cell = listItem.get_child();
         const thumbnailFrame = cell.get_first_child();
         const thumbnail = thumbnailFrame.get_child();
-        const picture = thumbnail.get_child_by_name('preview');
         const label = thumbnailFrame.get_next_sibling();
         const name = info.get_name();
         if (previewKind === 'image') {
-          clearMediaFolderPreview(thumbnail);
-          picture.set_file(folder.get_child(name));
-          thumbnail.set_visible_child_name('preview');
+          bindMediaFolderPreview(
+            thumbnail,
+            folder.get_child(name),
+            info,
+            this._imageThumbnailQueue,
+            isImageThumbnailCancellation,
+          );
         } else {
-          bindMediaFolderVideoPreview(
+          bindMediaFolderPreview(
             thumbnail,
             folder.get_child(name),
             info,
             this._videoThumbnailQueue,
+            isVideoThumbnailCancellation,
           );
         }
         label.set_label(name);
